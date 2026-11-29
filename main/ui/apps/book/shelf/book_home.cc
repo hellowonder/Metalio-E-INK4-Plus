@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <utility>
 #include <lvgl.h>
 #include "ui/apps/book/shelf/book_home.h"
 #include "assets/lang_config.h"
@@ -22,6 +24,8 @@
 #include "ui/apps/book/cover/book_cover_workers.h"
 #include "business/reader/book_reader_prefs.h"
 #include "ui/apps/book/shelf/book_bookshelf.h"
+#include "ui/apps/book/shelf/local_shelf_model.h"
+#include "ui/apps/book/weread/weread_shelf_model.h"
 #include "ui/apps/book/weread/weread_status_screen.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
 #include "ui/common/runtime/screen_common_nav.h"
@@ -403,8 +407,13 @@ void RenderReadingHome() {
         for (int k = 0; k < 2; ++k) {
             const int idx = stats.has_recent ? stats.recent_indices[k] : -1;
             if (idx >= 0 && idx < static_cast<int>(st.shelf.books.size())) {
+                const auto& info = st.shelf.books[static_cast<size_t>(idx)];
+                std::shared_ptr<reader::book_screen::IBookModel> cover_model =
+                    info.source == BookSource::kWeRead ? reader::book_screen::CreateRecentWeReadBookModel(info)
+                                                       : reader::book_screen::CreateLocalBookModel(info);
                 CreateBookCoverCell(recent_row, st.shelf.books[static_cast<size_t>(idx)], idx, recent_cell_w,
-                                    recent_cover_h, st.shelf.recent_covers, false, kRecentTitleGap, true);
+                                    recent_cover_h, st.shelf.recent_covers, false, kRecentTitleGap, true, false,
+                                    std::move(cover_model));
             } else {
                 make_empty_recent_slot(recent_row);
             }

@@ -40,7 +40,7 @@ WeReadReaderAdapter      └─ 下载的 EPUB 文件
 | `main/ui/apps/book/weread/weread_shelf_screen.*` | WeRead 书架入口工厂，不再绘制独立书架 UI；创建 `WeReadShelfModel` 后交给通用 `CreateBookshelfScreen`。登录后同步、普通缓存入口和离线入口在这里配置。 |
 | `main/ui/apps/book/shelf/book_bookshelf.*` | 本地与 WeRead 共用的书架 UI。根据 model capabilities 显示或隐藏搜索、列表模式、刷新、登录和多选等控件。 |
 | `main/ui/apps/book/shelf/book_shelf_list.*` | 书架分页协调。把请求发给当前 `IShelfModel`，轮询异步结果，并将通用条目转换为现有书架控件使用的数据。 |
-| `main/ui/apps/book/cover/book_cover_cell.*`、`book_cover_workers.*` | 共用封面控件和后台封面任务。WeRead 通过 `IBookModel::LoadCover` 加载；本地书继续使用本地封面流程。 |
+| `main/ui/apps/book/cover/book_cover_cell.*`、`book_cover_workers.*` | 共用封面控件和后台封面任务。通过 `IBookModel` 分别加载本地与 WeRead 封面，并复用运行期缩略图缓存。 |
 | `main/ui/apps/book/shelf/book_home.cc` | 阅读应用首页的“我的书架”和“微信读书”两个入口。 |
 | `main/business/reader/book_home_snapshot.*` | 最近阅读记录。除路径外持久化来源和 WeRead book ID，以便从首页重新打开微信读书书。 |
 | `main/business/reader/book_session.*` | 原阅读器的本地进度保存和阅读状态；增加 WeRead 来源元数据、章节进度跳转、进度保存 observer 和阅读进度比较所需的本地时间查询。 |
@@ -102,7 +102,7 @@ EPUB 文件名由清理后的书名和 book ID 组成。下载时写入同目录
 
 下载器生成的是标准 ZIP 容器，但条目采用 **Store（不压缩）**。它使用项目内的简易 ZIP writer，避免此前 minizip `zipOpen3` 在 `book_open` worker 上造成的栈保护故障。EPUB 本身仍是 ZIP 格式，原 reader 无需改为读取解压目录。
 
-微信读书封面由书架 worker 下载并转换为 L8 像素，持久缓存到 WeRead 状态目录。封面缓存失效或联网失败不应影响书籍正文打开。
+微信读书封面由书架 worker 下载并转换为 L8 像素，持久缓存到 WeRead 状态目录；解码后的显示尺寸缩略图也写入共享的 RAM/PSRAM `list_thumbnail_cache`，缓存标识为 `weread:<bookId>`，封面 URL 校验值作为版本。阅读首页最近阅读项通过 WeRead book model 加载封面；若最近记录没有封面 URL，model 在后台从本地书架缓存补充元数据，并可读取同一 bookId 的最近缩略图。封面缓存失效或联网失败不应影响书籍正文打开。
 
 ## 阅读进度同步
 

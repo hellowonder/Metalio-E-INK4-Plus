@@ -11,7 +11,9 @@ namespace reader::weread::ui {
 class WeReadBookModel final : public reader::book_screen::IBookModel {
 public:
     explicit WeReadBookModel(reader::weread::RemoteBook book);
+    WeReadBookModel(reader::weread::RemoteBook book, std::string local_epub_path);
     const reader::book_screen::BookMetadata& Metadata() const override { return metadata_; }
+    bool LoadCachedCover(int max_width, int max_height, ::RasterImage& out) const override;
     reader::book_screen::ModelResult LoadCover(int max_width, int max_height,
                                                 ::RasterImage& out,
                                                 const std::atomic<bool>* cancelled = nullptr) override;
@@ -59,3 +61,7 @@ private:
 };
 
 }  // namespace reader::weread::ui
+
+namespace reader::book_screen {
+std::shared_ptr<IBookModel> CreateRecentWeReadBookModel(const BookInfo& info);
+}

@@ -3,6 +3,8 @@
 #include "board.h"
 #include "business/weread/weread_store.h"
 #include "business/weread/weread_error_text.h"
+#include "business/reader/book_cover_sidecar.h"
+#include "business/reader/list_thumbnail_cache.h"
 #include "boards/common/storage/sd_access.h"
 #include "infra/image/image_decode.h"
 #include "infra/network/http/http_download_file.h"
@@ -35,6 +37,18 @@ std::string NormalizeCoverUrl(std::string url) {
     return url;
 }
 
+uint32_t CoverUrlRevision(const std::string& url) {
+    uint32_t hash = 2166136261u;
+    for (const unsigned char byte : url) {
+        hash = (hash ^ byte) * 16777619u;
+    }
+    return hash;
+}
+
+std::string CoverCacheKey(const std::string& book_id) {
+    return "weread:" + book_id;
+}
+
 std::vector<reader::book_screen::ShelfEntry> MakeEntries(
     const std::vector<reader::weread::RemoteBook>& books) {
     std::vector<reader::book_screen::ShelfEntry> entries;
@@ -52,7 +66,11 @@ std::vector<reader::book_screen::ShelfEntry> MakeEntries(
 }
 }  // namespace
 
-WeReadBookModel::WeReadBookModel(reader::weread::RemoteBook book) : remote_(std::move(book)) {
+WeReadBookModel::WeReadBookModel(reader::weread::RemoteBook book)
+    : WeReadBookModel(book, reader::weread::WeReadStore{}.LocalEpubPath(book)) {}
+
+WeReadBookModel::WeReadBookModel(reader::weread::RemoteBook book, std::string local_epub_path)
+    : remote_(std::move(book)) {
     metadata_.id = remote_.book_id;
     metadata_.title = remote_.title;
     metadata_.author = remote_.author;
@@ -60,20 +78,69 @@ WeReadBookModel::WeReadBookModel(reader::weread::RemoteBook book) : remote_(std:
     metadata_.format = BookFormat::kEpub;
     metadata_.source = BookSource::kWeRead;
     metadata_.source_id = remote_.book_id;
-    metadata_.local_path = reader::weread::WeReadStore{}.LocalEpubPath(remote_);
+    metadata_.local_path = local_epub_path.empty() ? reader::weread::WeReadStore{}.LocalEpubPath(remote_)
+                                                   : std::move(local_epub_path);
+}
+
+bool WeReadBookModel::LoadCachedCover(int max_width, int max_height, ::RasterImage& out) const {
+    if (max_width <= 0 || max_height <= 0) return false;
+    if (remote_.cover_url.empty())
+        return GetLatestListThumbnail(CoverCacheKey(remote_.book_id).c_str(), max_width, max_height, out);
+    return GetListThumbnail(CoverCacheKey(remote_.book_id).c_str(), max_width, max_height,
+                            remote_.cover_url.size(), CoverUrlRevision(remote_.cover_url), out);
 }
 
 reader::book_screen::ModelResult WeReadBookModel::LoadCover(
     int max_width, int max_height, ::RasterImage& out, const std::atomic<bool>* cancelled) {
     using Code = reader::book_screen::ModelResultCode;
     out.Reset();
-    if (max_width <= 0 || max_height <= 0 || remote_.cover_url.empty())
-        return {Code::kFailed, "cover URL or target size is invalid"};
+    if (max_width <= 0 || max_height <= 0)
+        return {Code::kFailed, "cover target size is invalid"};
     if (cancelled && cancelled->load(std::memory_order_acquire))
         return {Code::kCancelled, "cover request cancelled"};
 
     reader::weread::WeReadStore store;
-    const std::string cache_path = store.CachedCoverPath(remote_);
+    reader::weread::RemoteBook book = remote_;
+    const std::string list_cache_key = CoverCacheKey(book.book_id);
+    if (book.cover_url.empty()) {
+        std::vector<reader::weread::RemoteBook> cached_shelf;
+        if (store.LoadShelf(cached_shelf)) {
+            const auto found = std::find_if(cached_shelf.begin(), cached_shelf.end(), [&](const auto& item) {
+                return item.book_id == book.book_id;
+            });
+            if (found != cached_shelf.end()) book = *found;
+        }
+    }
+    if (book.cover_url.empty() && GetLatestListThumbnail(list_cache_key.c_str(), max_width, max_height, out))
+        return {};
+
+    auto load_embedded = [&]() {
+        SdAccessTransaction access;
+        if (!access || SdAccessIsQuiescing()) return false;
+        BookInfo info;
+        info.path = metadata_.local_path;
+        info.title = metadata_.title;
+        info.author = metadata_.author;
+        info.format = metadata_.format;
+        info.source = BookSource::kWeRead;
+        info.source_id = metadata_.source_id;
+        return BookCoverLoader_LoadBookDetailCover(info, max_width, max_height, out, cancelled);
+    };
+
+    if (book.cover_url.empty()) {
+        if (!metadata_.local_path.empty() && load_embedded() && !out.empty()) {
+            CacheListThumbnail(CoverCacheKey(book.book_id).c_str(), max_width, max_height, 0, 0, out);
+            return {};
+        }
+        return {Code::kUnavailable, "WeRead cover metadata is unavailable"};
+    }
+
+    const size_t list_cache_bytes = book.cover_url.size();
+    const int64_t list_cache_revision = CoverUrlRevision(book.cover_url);
+    if (GetListThumbnail(list_cache_key.c_str(), max_width, max_height, list_cache_bytes, list_cache_revision, out))
+        return {};
+
+    const std::string cache_path = store.CachedCoverPath(book);
     if (!cache_path.empty()) {
         bool exists = false;
         {
@@ -84,11 +151,13 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
                                                cancelled ? IsCancelled : nullptr,
                                                const_cast<std::atomic<bool>*>(cancelled))) {
                 out.BindDsc();
+                CacheListThumbnail(list_cache_key.c_str(), max_width, max_height, list_cache_bytes, list_cache_revision,
+                                   out);
                 return {};
             }
         }
         if (exists) {
-            ESP_LOGW(kTag, "invalid cached cover; removing book=%s", remote_.book_id.c_str());
+            ESP_LOGW(kTag, "invalid cached cover; removing book=%s", book.book_id.c_str());
             SdAccessTransaction access;
             if (access) unlink(cache_path.c_str());
             out.Reset();
@@ -98,17 +167,29 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
         return {Code::kCancelled, "cover request cancelled"};
 
     PowerNeedHold network_hold(PowerNeed::OtaDownload);
-    if (!Board::GetInstance().EnsureNetworkReady())
+    if (!Board::GetInstance().EnsureNetworkReady()) {
+        if (load_embedded() && !out.empty()) {
+            CacheListThumbnail(list_cache_key.c_str(), max_width, max_height, list_cache_bytes, list_cache_revision,
+                               out);
+            return {};
+        }
         return {Code::kUnavailable, "network unavailable"};
+    }
     std::string error;
-    const std::string url = NormalizeCoverUrl(remote_.cover_url);
+    const std::string url = NormalizeCoverUrl(book.cover_url);
     auto downloaded = DownloadHttpToCache(url.c_str(), error, nullptr,
                                           cancelled ? IsCancelled : nullptr,
                                           const_cast<std::atomic<bool>*>(cancelled),
                                           HttpCacheApp::Books);
-    if (!downloaded)
+    if (!downloaded) {
+        if (load_embedded() && !out.empty()) {
+            CacheListThumbnail(list_cache_key.c_str(), max_width, max_height, list_cache_bytes, list_cache_revision,
+                               out);
+            return {};
+        }
         return {cancelled && cancelled->load(std::memory_order_acquire) ? Code::kCancelled : Code::kUnavailable,
                 error.empty() ? "cover download failed" : std::move(error)};
+    }
     if (cancelled && cancelled->load(std::memory_order_acquire))
         return {Code::kCancelled, "cover request cancelled"};
     if (!DecodeImageFileToL8(downloaded->path.c_str(), max_width, max_height, out,
@@ -119,7 +200,8 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
                 "cover image could not be decoded"};
     }
     out.BindDsc();
-    store.SaveCoverCache(remote_, downloaded->path);
+    store.SaveCoverCache(book, downloaded->path);
+    CacheListThumbnail(list_cache_key.c_str(), max_width, max_height, list_cache_bytes, list_cache_revision, out);
     return {};
 }
 
@@ -349,3 +431,13 @@ bool WeReadShelfModel::HasKnownPageCount() const {
 }
 
 }  // namespace reader::weread::ui
+
+namespace reader::book_screen {
+std::shared_ptr<IBookModel> CreateRecentWeReadBookModel(const BookInfo& info) {
+    reader::weread::RemoteBook book;
+    book.book_id = info.source_id;
+    book.title = info.title;
+    book.author = info.author;
+    return std::make_shared<reader::weread::ui::WeReadBookModel>(std::move(book), info.path);
+}
+}  // namespace reader::book_screen

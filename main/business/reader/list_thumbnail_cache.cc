@@ -86,6 +86,28 @@ bool GetListThumbnail(const char* path, int width, int height, size_t bytes, int
     return false;
 }
 
+bool GetLatestListThumbnail(const char* key, int width, int height, RasterImage& out) try {
+    if (!key) return false;
+    FirmwareMemoryDemand demand(size_t(std::max(0, width)) * std::max(0, height));
+    std::lock_guard<std::mutex> lock(s_mutex);
+    CheckMediumLocked();
+    TrimListThumbnails();
+    CachedListThumbnail* latest = nullptr;
+    for (auto& item : s_cache) {
+        if (item.path == key && item.width == width && item.height == height && !item.image.empty() &&
+            (!latest || item.used > latest->used)) {
+            latest = &item;
+        }
+    }
+    if (!latest || !FirmwarePsramCanAllocate(latest->image.pixels.size())) return false;
+    out = latest->image;
+    latest->used = ++s_used;
+    return true;
+} catch (const std::bad_alloc&) {
+    ESP_LOGD("ListThumbCache", "latest cache copy unavailable");
+    return false;
+}
+
 bool ListThumbnailUnavailable(const char* path, size_t bytes, int64_t mtime) {
     if (!path) {
         return false;

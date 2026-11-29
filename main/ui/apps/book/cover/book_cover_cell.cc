@@ -22,7 +22,8 @@
 #include "ui/common/drawing/ui_theme.h"
 
 lv_obj_t* CreateCoverSlot(lv_obj_t* parent, const BookInfo& info, lv_coord_t w, lv_coord_t h, RasterImage* cover_out,
-                          bool* need_embed_fill, bool directory) {
+                          bool* need_embed_fill, bool directory,
+                          const std::shared_ptr<reader::book_screen::IBookModel>& model) {
     if (need_embed_fill != nullptr) {
         *need_embed_fill = false;
     }
@@ -56,8 +57,10 @@ lv_obj_t* CreateCoverSlot(lv_obj_t* parent, const BookInfo& info, lv_coord_t w, 
     lv_obj_clear_flag(ph_lbl, LV_OBJ_FLAG_CLICKABLE);
     bool cached = false;
     if (!directory && cover_out) {
-        cached = GetListThumbnail(info.path.c_str(), CoverFrameInner(w), CoverFrameInner(h), info.file_size, info.mtime,
-                                  *cover_out);
+        cached = model ? model->LoadCachedCover(CoverFrameInner(w), CoverFrameInner(h), *cover_out)
+                       : GetListThumbnail(info.path.c_str(), CoverFrameInner(w), CoverFrameInner(h), info.file_size,
+                                          info.mtime, *cover_out);
+        cached = cached && !cover_out->empty();
         if (cached) {
             lv_image_set_src(img, &cover_out->dsc);
             lv_obj_center(img);
@@ -66,10 +69,15 @@ lv_obj_t* CreateCoverSlot(lv_obj_t* parent, const BookInfo& info, lv_coord_t w, 
         }
     }
     if (need_embed_fill) {
-        *need_embed_fill = !directory && !cached && cover_out && !info.path.empty() &&
+        *need_embed_fill = !model && !directory && !cached && cover_out && !info.path.empty() &&
                            !ListThumbnailUnavailable(info.path.c_str(), info.file_size, info.mtime);
     }
     return host;
+}
+
+lv_obj_t* CreateCoverSlot(lv_obj_t* parent, const BookInfo& info, lv_coord_t w, lv_coord_t h, RasterImage* cover_out,
+                          bool* need_embed_fill, bool directory) {
+    return CreateCoverSlot(parent, info, w, h, cover_out, need_embed_fill, directory, nullptr);
 }
 
 // 书架 / 最近阅读：封面 + 可选书名
@@ -98,7 +106,7 @@ lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const BookInfo& info, int index,
 
     auto cover = std::make_unique<RasterImage>();
     bool need_embed_fill = false;
-    lv_obj_t* host = CreateCoverSlot(cell, info, cell_w, cover_h, cover.get(), &need_embed_fill, directory);
+    lv_obj_t* host = CreateCoverSlot(cell, info, cell_w, cover_h, cover.get(), &need_embed_fill, directory, model);
     cover_store.push_back(std::move(cover));
     if (!directory && model) {
         EnqueueModelCoverFill(std::move(model), CoverFrameInner(cell_w), CoverFrameInner(cover_h), host,

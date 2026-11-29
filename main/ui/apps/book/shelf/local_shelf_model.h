@@ -27,4 +27,7 @@ private:
     uint32_t library_revision_ = 0;
 };
 
+/** Create the source model used by shared cover cells for a local book. */
+std::shared_ptr<IBookModel> CreateLocalBookModel(BookInfo info);
+
 }  // namespace reader::book_screen

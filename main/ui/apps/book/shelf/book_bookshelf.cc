@@ -739,7 +739,7 @@ void RenderBookshelfPage() {
             std::shared_ptr<reader::book_screen::IBookModel> book_model;
             if (i < static_cast<int>(st.shelf.shelf_entry_models.size())) {
                 auto candidate = st.shelf.shelf_entry_models[static_cast<size_t>(i)];
-                if (candidate && candidate->Metadata().source == BookSource::kWeRead)
+                if (candidate && st.shelf.shelf_entries[i].kind == BookDirEntry::Kind::kBook)
                     book_model = std::move(candidate);
             }
             auto* cell = CreateBookCoverCell(row, st.shelf.books[static_cast<size_t>(i)], i, cell_w, cover_h,

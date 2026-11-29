@@ -3,9 +3,12 @@
 #include "business/reader/book_library.h"
 #include "business/reader/book_cover_sidecar.h"
 #include "business/reader/list_thumbnail_cache.h"
+#include "boards/common/storage/sd_access.h"
 #include "infra/storage/sd_paths.h"
 
 #include <cstring>
+#include <sys/stat.h>
+#include <utility>
 
 namespace reader::book_screen {
 namespace {
@@ -21,11 +24,28 @@ public:
         metadata_.modified_at = info_.mtime;
     }
     const BookMetadata& Metadata() const override { return metadata_; }
+    bool LoadCachedCover(int width, int height, ::RasterImage& out) const override {
+        if (info_.file_size == 0 && info_.mtime == 0) return false;  // Home snapshot lacks file-version metadata.
+        return GetListThumbnail(info_.path.c_str(), width, height, info_.file_size, info_.mtime, out) && !out.empty();
+    }
     ModelResult LoadCover(int width, int height, ::RasterImage& out,
                           const std::atomic<bool>* cancelled) override {
         if (cancelled && cancelled->load(std::memory_order_acquire))
             return {ModelResultCode::kCancelled, "cover request cancelled"};
-        if (GetListThumbnail(info_.path.c_str(), width, height, info_.file_size, info_.mtime, out)) return {};
+        if (LoadCachedCover(width, height, out)) return {};
+        SdAccessTransaction access;
+        if (!access || SdAccessIsQuiescing())
+            return {ModelResultCode::kUnavailable, "SD card is unavailable"};
+        if (info_.file_size == 0 && info_.mtime == 0) {
+            struct stat file_status {};
+            if (stat(info_.path.c_str(), &file_status) != 0 || !S_ISREG(file_status.st_mode))
+                return {ModelResultCode::kUnavailable, "local book is unavailable"};
+            info_.file_size = static_cast<size_t>(file_status.st_size);
+            info_.mtime = file_status.st_mtime;
+            metadata_.file_size = info_.file_size;
+            metadata_.modified_at = info_.mtime;
+        }
+        if (LoadCachedCover(width, height, out)) return {};
         if (BookCoverLoader_LoadBookDetailCover(info_, width, height, out) && !out.empty()) {
             CacheListThumbnail(info_.path.c_str(), width, height, info_.file_size, info_.mtime, out);
             return {};
@@ -38,6 +58,10 @@ private:
 };
 
 }  // namespace
+
+std::shared_ptr<IBookModel> CreateLocalBookModel(BookInfo info) {
+    return std::make_shared<LocalBookModel>(std::move(info));
+}
 
 bool LocalShelfModel::Accept(const char* path, bool directory) {
     // HACK: WeRead EPUB 目前必须留在 books 下，以便复用阅读器的进度、最近阅读等路径逻辑；

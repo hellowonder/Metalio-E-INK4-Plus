@@ -187,6 +187,7 @@ static void RunListCoverWork(ListCoverFillWork* work) {
             }
             if ((done->metadata_ready || item.model) && item.max_w > 0 && item.max_h > 0) {
                 if (item.model) {
+                    // The source model owns cache identity and source-specific fallback (local EPUB vs WeRead).
                     const auto result = item.model->LoadCover(item.max_w, item.max_h, done->cover,
                                                                work->cancelled.get());
                     if (!result && result.code != reader::book_screen::ModelResultCode::kCancelled)

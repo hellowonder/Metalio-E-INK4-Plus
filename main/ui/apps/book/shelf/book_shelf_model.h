@@ -49,6 +49,8 @@ class IBookModel {
 public:
     virtual ~IBookModel() = default;
     virtual const BookMetadata& Metadata() const = 0;
+    /** Fast RAM-cache lookup for a rendered cover; implementations choose the correct source key. */
+    virtual bool LoadCachedCover(int, int, ::RasterImage&) const { return false; }
     virtual ModelResult LoadCover(int max_width, int max_height, ::RasterImage& out,
                                   const std::atomic<bool>* cancelled = nullptr) = 0;
 };

@@ -147,3 +147,7 @@ EPUB 文件名由清理后的书名和 book ID 组成。下载时写入同目录
 - 修改本地书架扫描、分页或搜索：从 `main/ui/apps/book/shelf/local_shelf_model.*` 入手。
 - 修改 WeRead 书架缓存、远端刷新或封面数据：从 `main/ui/apps/book/weread/weread_shelf_model.*` 入手；修改 WeRead 书架入口模式时再看 `weread_shelf_screen.*`。
 - 修改 WeRead 来源如何进入通用 reader、返回书架或启动进度保存：检查 `book_open_worker.cc`、`book_nav.cc` 和 `BookSession`，不要把 WeRead API 逻辑塞进正文 UI。
+
+## TODO
+
+- WeRead 下载的 EPUB 当前保存在 `books/WeRead`。阅读器核心按传入路径打开文件，本身不要求文件位于 `books`；但进度、书签、封面辅助数据和最近阅读记录等配套逻辑目前按 `books` 路径生成或校验。因此暂时在本地书架筛选时隐藏 `books/WeRead` 目录，这是一个有意保留的 hack。后续应统一这些配套数据的路径与来源标识，使 WeRead EPUB 可以移到专用应用数据目录，同时继续支持进度、最近阅读和离线书架，再移除该筛选 hack。

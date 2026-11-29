@@ -3,6 +3,9 @@
 #include "business/reader/book_library.h"
 #include "business/reader/book_cover_sidecar.h"
 #include "business/reader/list_thumbnail_cache.h"
+#include "infra/storage/sd_paths.h"
+
+#include <cstring>
 
 namespace reader::book_screen {
 namespace {
@@ -37,6 +40,9 @@ private:
 }  // namespace
 
 bool LocalShelfModel::Accept(const char* path, bool directory) {
+    // HACK: WeRead EPUB 目前必须留在 books 下，以便复用阅读器的进度、最近阅读等路径逻辑；
+    // 但 WeRead 有独立书架，因此不要把它的存储目录作为普通本地文件夹展示。
+    if (directory && path && std::strcmp(path, SD_PATH_WEREAD_BOOKS) == 0) return false;
     return directory || DetectFormatByPath(path) != BookFormat::kUnknown;
 }
 

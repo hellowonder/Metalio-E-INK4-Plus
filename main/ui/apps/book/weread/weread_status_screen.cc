@@ -49,7 +49,8 @@ void SessionWorker(void* raw) {
     std::vector<reader::weread::RemoteBook> cached_books;
     bool cache_exists = false;
     const bool cache_ok = store.LoadShelf(cached_books, &cache_exists);
-    const bool can_enter_shelf = logged_in || (cache_ok && cache_exists);
+    // 缓存书架仍通过登录页的“离线进入”显式选择，避免无会话时误入在线模式。
+    const bool can_enter_shelf = logged_in;
     ESP_LOGI(kTag, "status check complete logged_in=%d shelf_cache=%d generation=%u",
              logged_in ? 1 : 0, cache_ok && cache_exists ? 1 : 0, static_cast<unsigned>(generation));
     auto* result = new (std::nothrow) StatusResult{generation, can_enter_shelf};

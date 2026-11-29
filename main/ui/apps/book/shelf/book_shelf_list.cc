@@ -235,6 +235,8 @@ static void ShelfDirectoryTick(lv_timer_t*) {
         if (st.shelf.model->PollPage(page)) ApplyShelfModelPage(page);
         if (!st.shelf.directory_loading && st.shelf.list_footer) {
             if (st.shelf.model->HasKnownPageCount()) {
+                lv_label_set_text_fmt(st.shelf.list_footer, "%d/%d", st.shelf.list_page + 1,
+                                      std::max(1, st.shelf.model->PageCount()));
                 lv_timer_del(s_shelf_directory_timer);
                 s_shelf_directory_timer = nullptr;
             } else {

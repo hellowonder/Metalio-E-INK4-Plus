@@ -42,6 +42,7 @@ std::atomic<bool> s_worker_alive{false};
 lv_obj_t* s_status = nullptr;
 lv_obj_t* s_qr_frame = nullptr;
 lv_obj_t* s_qr = nullptr;
+lv_obj_t* s_qr_error = nullptr;
 WeReadScreenFactory s_on_success = nullptr;
 WeReadScreenFactory s_on_cancel = nullptr;
 WeReadScreenFactory s_on_offline = nullptr;
@@ -94,8 +95,21 @@ void HandleUiMessage(std::unique_ptr<WeReadLoginUiMessage> message) {
         ESP_LOGI(TAG, "login QR update finished result=%d tick_stack_hwm=%u bytes",
                  static_cast<int>(result),
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
-        if (result != LV_RESULT_OK)
-            lv_label_set_text(s_status, "二维码生成失败，请返回后重试");
+        if (result != LV_RESULT_OK) {
+            lv_obj_add_flag(s_qr, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(s_qr_error, "二维码生成失败，请点击刷新重试");
+            lv_obj_remove_flag(s_qr_error, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(s_status, "二维码暂时无法显示");
+        } else {
+            lv_obj_remove_flag(s_qr, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_qr_error, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else if (message->kind == MessageKind::kStatus) {
+        // 获取或轮询二维码失败时保持登录页，错误信息放在二维码区域，底部操作仍可用。
+        if (s_qr_frame) lv_obj_add_flag(s_qr_frame, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_qr, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_qr_error, message->text.c_str());
+        lv_obj_remove_flag(s_qr_error, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -112,6 +126,7 @@ void OnScreenDeleted(lv_event_t* event) {
         s_status = nullptr;
         s_qr_frame = nullptr;
         s_qr = nullptr;
+        s_qr_error = nullptr;
         s_on_success = nullptr;
         s_on_cancel = nullptr;
         s_on_offline = nullptr;
@@ -143,6 +158,7 @@ void OnRefreshQr(lv_event_t*) {
     ESP_LOGI(TAG, "login QR refresh requested attempt=%u", static_cast<unsigned>(attempt));
     if (s_status) lv_label_set_text(s_status, "正在申请新的登录二维码…");
     if (s_qr_frame) lv_obj_add_flag(s_qr_frame, LV_OBJ_FLAG_HIDDEN);
+    if (s_qr_error) lv_obj_add_flag(s_qr_error, LV_OBJ_FLAG_HIDDEN);
 }
 
 /**
@@ -263,6 +279,9 @@ lv_obj_t* CreateWeReadLoginScreen(WeReadScreenFactory on_success, WeReadScreenFa
     s_qr = UiCreateQrCode(content, UiSx(240));
     s_qr_frame = lv_obj_get_parent(s_qr);
     lv_obj_add_flag(s_qr_frame, LV_OBJ_FLAG_HIDDEN);
+    s_qr_error = MakeLabel(content, "", LV_PCT(100), body_font);
+    lv_obj_set_style_text_align(s_qr_error, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_add_flag(s_qr_error, LV_OBJ_FLAG_HIDDEN);
 
     // 操作行固定在页面底部，二维码显隐时按钮位置保持稳定。
     lv_obj_t* actions = lv_obj_create(root);

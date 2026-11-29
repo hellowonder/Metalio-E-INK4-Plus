@@ -38,6 +38,7 @@ WeReadReaderAdapter      └─ 下载的 EPUB 文件
 | `main/ui/apps/book/shelf/local_shelf_model.*` | 本地文件系统的 `IShelfModel` 实现。异步读取 SD 卡目录、分页和搜索，并提供本地书籍元数据/封面加载。 |
 | `main/ui/apps/book/weread/weread_shelf_model.*` | WeRead 的 `IShelfModel` 和 `IBookModel` 实现。后台读取缓存或同步书架，响应刷新和登录状态，并从缓存/网络加载封面。 |
 | `main/ui/apps/book/weread/weread_shelf_screen.*` | WeRead 书架入口工厂，不再绘制独立书架 UI；创建 `WeReadShelfModel` 后交给通用 `CreateBookshelfScreen`。登录后同步、普通缓存入口和离线入口在这里配置。 |
+| `main/ui/apps/book/weread/weread_articles_screen.*` | 公众号文章列表 screen。进入页面先联网获取文章，失败时显示缓存目录并提示原因；文章 EPUB 由 reader 打开，返回时回到文章列表。 |
 | `main/ui/apps/book/shelf/book_bookshelf.*` | 本地与 WeRead 共用的书架 UI。根据 model capabilities 显示或隐藏搜索、列表模式、刷新、登录和多选等控件。 |
 | `main/ui/apps/book/shelf/book_shelf_list.*` | 书架分页协调。把请求发给当前 `IShelfModel`，轮询异步结果，并将通用条目转换为现有书架控件使用的数据。 |
 | `main/ui/apps/book/cover/book_cover_cell.*`、`book_cover_workers.*` | 共用封面控件和后台封面任务。通过 `IBookModel` 分别加载本地与 WeRead 封面，并复用运行期缩略图缓存。 |
@@ -60,11 +61,15 @@ WeReadReaderAdapter      └─ 下载的 EPUB 文件
                                   └─ 离线进入 ─► 缓存书架（不请求远端）
 
 共用书架 UI（LocalShelfModel / WeReadShelfModel）
-       │ 点击书籍
-       ▼
-共用 Reader 加载页 ─► 共用正文 Reader
-       ▲                                       │
-       └──────────────── 返回书架 ────────────┘
+       ├─ 点击普通书籍 ─► 共用 Reader 加载页 ─► 共用正文 Reader
+       └─ 点击公众号（MP_WXS_）
+             ▼
+          公众号文章列表（联网获取，失败时显示缓存）
+             │ 点击文章
+             ▼
+          共用 Reader 加载页 ─► 共用正文 Reader
+             ▲                       │
+             └──── 返回文章列表 ─────┘
 ```
 
 普通 WeRead 书架页进入时读取 SD 卡书架缓存并显示，不自动请求远端书架；未缓存的封面可在线后台加载。用户点共享书架顶部的“刷新”后才同步远端书架。同步成功时会与原书架缓存比较；远端已删除的书籍会清除对应的本地 EPUB、封面及独立缓存目录。登录成功后会自动同步一次。如果刷新返回未登录或会话失效，页面转到扫码登录；取消扫码回到缓存书架，登录成功后进入书架并同步。离线书架只读本地缓存，不执行书架同步或封面下载；离线页上的登录按钮直接打开扫码页。
@@ -84,7 +89,9 @@ WeReadReaderAdapter      └─ 下载的 EPUB 文件
 - `format = BookFormat::kEpub`
 - `path = WeReadStore::LocalEpubPath(...)`
 
-之后进入现有的 `StartReadAsync` 和 `OpenBookWorker`。worker 根据 `BookInfo::source` 分流：本地书直接走本地准备；WeRead 书先调用 `PrepareReaderBook`。最近阅读入口会优先检查最近记录保存的实际 EPUB 路径，以兼容书名变化或书目离开当前书架；该路径无效时才退回按 book ID 和当前元数据生成的路径。准备阶段检查缓存 EPUB 是否可打开；无效或不存在时调用 `DownloadBook`，下载成功后再用普通 `BookSession::Open` 解析和排版。
+普通书之后进入现有的 `StartReadAsync` 和 `OpenBookWorker`。点击 `MP_WXS_` 开头的书架条目会进入单独的公众号文章列表 screen。文章项携带公众号 ID 和 review ID，点击后由 `PrepareReaderArticle` 检查缓存或调用 `/web/mp/content` 获取正文，下载正文图片并生成 EPUB，再由普通 `BookSession::Open` 解析和排版。文章阅读不加入首页“最近阅读”，但仍使用本地阅读位置和设备阅读时长统计；不向微信读书上报文章进度。返回时重建文章列表并重新请求远端目录，缓存目录在网络失败时保留显示。
+
+普通书的准备阶段检查缓存 EPUB 是否可打开；无效或不存在时调用 `DownloadBook`。最近阅读入口会优先检查最近记录保存的实际 EPUB 路径，以兼容书名变化或书目离开当前书架；该路径无效时才退回按 book ID 和当前元数据生成的路径。
 
 准备进度由 WeRead adapter 将下载和同步阶段映射到 reader 打开页的 0–72%；普通 `BookSession::Open` 占 72–100%。进度消息同时传递当前阶段说明，例如检查本地 EPUB、下载正文、准备进度同步和读取远端进度。这样用户始终在 reader 打开页等待，不需要在书架页展示下载状态。
 
@@ -96,6 +103,8 @@ WeReadReaderAdapter      └─ 下载的 EPUB 文件
 
 - 会话和 WeRead 状态：`/sdcard/metalio/e-ink/settings/weread`
 - 微信读书 EPUB：`/sdcard/metalio/e-ink/books/WeRead`
+- 公众号文章 EPUB：`/sdcard/metalio/e-ink/books/WeRead/Articles/<公众号ID>/<reviewID>.epub`，不按时间自动删除；复用 WeRead 书架的远端书目删除清理，公众号从书架移除后清除文章缓存。
+- 公众号文章目录索引：`/sdcard/metalio/e-ink/settings/weread/articles-<公众号ID>.bin`
 - 书架缓存、封面缓存和按 book ID 隔离的工作缓存位于 WeRead 状态目录下。
 
 EPUB 文件名由清理后的书名和 book ID 组成。下载时写入同目录的临时文件，验证 EPUB 目录和 spine 后调用 `AtomicReplace` 发布。若目标文件已存在，存储层先备份旧文件；替换失败时尝试恢复。因此重复下载会替换旧副本，而不是因为目标已存在就失败。
@@ -134,7 +143,7 @@ EPUB 文件名由清理后的书名和 book ID 组成。下载时写入同目录
 
 - 普通 WeRead 书籍：登录、缓存书架、封面、下载 EPUB、共用 reader、远端进度读取和上报。
 - 离线使用：可以从登录页离线进入缓存书架，也可以打开已下载到本地的 EPUB；远端进度读取/上报和书架刷新需要网络。
-- 微信读书公众号文章：当前 `bookId` 以 `MP_WXS_` 开头时，下载器明确返回 `kUnsupportedContent`。公众号需要另一套文章列表和正文获取流程，尚不能作为普通 EPUB 打开。
+- 微信读书公众号文章：支持文章列表、正文与图片转 EPUB、离线重开和共用 reader；文章阅读不显示在最近阅读中，也不向远端同步进度。
 - 本地和 WeRead 书架目前已共用 screen，但通用 screen 仍保留了部分历史 `BookUiState`/`BookInfo` 表示和本地书架流程兼容代码；后续可继续把这些 UI 状态和旧数据转换从共享 screen 周边收敛到明确的 model/view state 边界。
 
 ## 后续开发时的入口

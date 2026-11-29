@@ -3,12 +3,14 @@
 #include "epub_document.h"
 #include "sd_access.h"
 #include "sd_paths.h"
+#include "infra/diagnostics/firmware_memory.h"
 #include <zlib.h>
 
 #include <cJSON.h>
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_rom_md5.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -711,21 +713,47 @@ std::string HtmlAttribute(std::string_view tag, std::string_view wanted) {
 class ChapterXhtmlSanitizer {
 public:
     using ImageResolver = std::function<bool(const std::string&, std::string&)>;
-    ChapterXhtmlSanitizer(FILE* input, FILE* output, std::string title, ImageResolver image_resolver)
-        : input_(input), output_(output), title_(std::move(title)), image_resolver_(std::move(image_resolver)) {}
+    ChapterXhtmlSanitizer(FILE* input, FILE* output, std::string title, ImageResolver image_resolver,
+                          bool article_body_only = false)
+        : input_(input), output_(output), title_(std::move(title)), image_resolver_(std::move(image_resolver)),
+          article_body_only_(article_body_only) {}
+
+    const char* FailureReason() const { return failure_reason_; }
+    bool ArticleBodyFound() const { return content_started_; }
+    unsigned OversizedTagCount() const { return oversized_tag_count_; }
 
     bool Convert() {
-        if (!input_ || !output_ || !Write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                                           "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>") ||
+        if (!input_ || !output_) return Fail("input_output_unavailable");
+        if (!Write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                   "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>") ||
             !WriteXmlText(title_) || !Write("</title><link rel=\"stylesheet\" type=\"text/css\" "
-                                             "href=\"styles.css\"/></head><body>")) return false;
-        for (;;) {
-            const int next = fgetc(input_);
-            if (next == EOF) {
-                if (ferror(input_)) return false;
-                break;
+                                            "href=\"styles.css\"/></head><body>"))
+            return Fail("xhtml_header_write");
+        std::array<char, 1024> buffer;
+        size_t used = 0, cursor = 0;
+        while (!content_finished_) {
+            if (cursor == used) {
+                used = fread(buffer.data(), 1, buffer.size(), input_);
+                if (ferror(input_)) return Fail("html_read");
+                if (!used) break;
+                cursor = 0;
             }
-            const char c = static_cast<char>(next);
+            const char c = buffer[cursor++];
+            if (!raw_end_.empty()) {
+                // JavaScript and CSS are raw text until the matching end tag.
+                if (raw_match_ == raw_end_.size() &&
+                    (c == '>' || c == '/' || std::isspace(static_cast<unsigned char>(c)))) {
+                    raw_end_ = {};
+                    raw_match_ = 0;
+                    in_tag_ = c != '>';
+                } else if (raw_match_ < raw_end_.size() &&
+                           std::tolower(static_cast<unsigned char>(c)) == raw_end_[raw_match_]) {
+                    ++raw_match_;
+                } else {
+                    raw_match_ = c == '<' ? 1 : 0;
+                }
+                continue;
+            }
             if (comment_) {
                 comment_tail_.push_back(c);
                 if (comment_tail_.size() > 3) comment_tail_.erase(0, comment_tail_.size() - 3);
@@ -733,34 +761,49 @@ public:
                 continue;
             }
             if (in_tag_) {
-                if (tag_.size() >= 8192) return false;
                 if (c == '>' && !quote_) {
-                    if (tag_ == "!--") { comment_ = true; in_tag_ = false; tag_.clear(); comment_tail_.clear(); }
-                    else {
-                        if (!ProcessTag()) return false;
-                        tag_.clear(); in_tag_ = false;
-                    }
+                    if (!ProcessTag()) return Fail("tag_processing");
+                    tag_.clear(); in_tag_ = false; tag_truncated_ = false;
                 } else {
-                    tag_.push_back(c);
+                    if (tag_.size() < kMaxHtmlTagBytes) tag_.push_back(c);
+                    else if (!tag_truncated_) {
+                        tag_truncated_ = true;
+                        ++oversized_tag_count_;
+                    }
+                    if (tag_.size() == 3 && tag_ == "!--") {
+                        comment_ = true;
+                        in_tag_ = false;
+                        tag_.clear();
+                        continue;
+                    }
                     if (quote_ && c == quote_) quote_ = 0;
                     else if (!quote_ && (c == '\'' || c == '"')) quote_ = c;
                 }
                 continue;
             }
-            if (c == '<') { in_tag_ = true; tag_.clear(); quote_ = 0; continue; }
-            if (skip_depth_) continue;
-            if (!EntityChar(c)) return false;
+            if (c == '<') { in_tag_ = true; tag_.clear(); tag_truncated_ = false; quote_ = 0; continue; }
+            if (skip_depth_ || (article_body_only_ && !content_started_)) continue;
+            if (!EntityChar(c)) return Fail("text_write");
         }
-        if (in_tag_) return false;
-        if (!entity_.empty() && !FlushEntity()) return false;
+        if (in_tag_) return Fail("truncated_tag");
+        if (!entity_.empty() && !FlushEntity()) return Fail("entity_write");
         while (!element_stack_.empty()) {
-            if (!Write("</" + element_stack_.back() + ">")) return false;
+            if (!Write("</" + element_stack_.back() + ">")) return Fail("xhtml_close_tag_write");
             element_stack_.pop_back();
         }
-        return Write("</body></html>") && fflush(output_) == 0 && (has_text_ || has_image_);
+        if (!Write("</body></html>") || fflush(output_) != 0) return Fail("xhtml_finalize");
+        if (!has_text_ && !has_image_)
+            return Fail(article_body_only_ && !content_started_ ? "article_body_not_found" : "empty_article_body");
+        return true;
     }
 
 private:
+    static constexpr size_t kMaxHtmlTagBytes = 8192;
+
+    bool Fail(const char* reason) {
+        failure_reason_ = reason;
+        return false;
+    }
     static bool Allowed(std::string_view name) {
         static constexpr std::string_view tags[] = {
             "p", "div", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre",
@@ -839,6 +882,10 @@ private:
         if (colon != std::string::npos) name.erase(0, colon + 1);
         const auto last = raw.find_last_not_of(" \t\r\n");
         const bool self_closing = last != std::string_view::npos && raw[last] == '/';
+        if (!closing && (name == "script" || name == "style")) {
+            if (!self_closing) raw_end_ = name == "script" ? "</script" : "</style";
+            return true;
+        }
         if (skip_depth_) {
             if (name == skip_name_) {
                 if (closing) --skip_depth_;
@@ -847,7 +894,28 @@ private:
             }
             return true;
         }
-        if (!closing && (name == "head" || name == "script" || name == "style")) {
+        if (article_body_only_) {
+            if (!content_started_) {
+                if (!closing && name == "div" &&
+                    (HtmlAttribute(raw, "id") == "js_content" ||
+                     HtmlAttribute(raw, "class").find("rich_media_content") != std::string::npos)) {
+                    content_started_ = true;
+                    content_depth_ = 1;
+                } else {
+                    return true;
+                }
+            } else if (content_finished_) {
+                return true;
+            } else if (name == "div") {
+                if (closing) {
+                    if (content_depth_ > 0) --content_depth_;
+                    if (content_depth_ == 0) content_finished_ = true;
+                } else if (!self_closing) {
+                    ++content_depth_;
+                }
+            }
+        }
+        if (!closing && name == "head") {
             if (!self_closing) { skip_name_ = name; skip_depth_ = 1; }
             return true;
         }
@@ -865,7 +933,8 @@ private:
             return true;
         }
         if (name == "img") {
-            const auto src = HtmlAttribute(raw, "src");
+            auto src = HtmlAttribute(raw, "src");
+            if (src.empty()) src = HtmlAttribute(raw, "data-src");
             const auto alt = HtmlAttribute(raw, "alt");
             std::string local_href;
             if (!src.empty() && image_resolver_ && image_resolver_(src, local_href)) {
@@ -916,9 +985,16 @@ private:
     ImageResolver image_resolver_;
     std::string tag_, entity_, skip_name_, comment_tail_;
     std::vector<std::string> element_stack_;
+    std::string_view raw_end_;
+    size_t raw_match_ = 0;
     char quote_ = 0;
     unsigned skip_depth_ = 0;
+    unsigned oversized_tag_count_ = 0;
     bool in_tag_ = false, comment_ = false, has_text_ = false, has_image_ = false;
+    bool article_body_only_ = false, content_started_ = false, content_finished_ = false;
+    bool tag_truncated_ = false;
+    unsigned content_depth_ = 0;
+    const char* failure_reason_ = "unknown";
 };
 
 /** 将纯文本章节按换行流式转换成 XHTML 段落，不在堆上保存整章。 */
@@ -1173,6 +1249,7 @@ bool WeReadService::ReportProgress(const std::string& book_id, const ProgressCon
  * 必须在 worker 中执行。progress 是可选的粗略进度回调，供阅读器准备页面显示。
  */
 Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, void*), void* progress_user) try {
+    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     if (!SafeBookId(book.book_id)) {
         ESP_LOGW("WeRead", "download rejected: invalid book id");
         return Error::kInvalidBook;
@@ -1542,6 +1619,262 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
     return Error::kNone;
 } catch (const std::bad_alloc &) {
     ESP_LOGW("WeRead", "not enough memory to download chapter");
+    return Error::kUnavailable;
+}
+
+Error WeReadService::DownloadArticle(const std::string& account_id, const RemoteArticle& article,
+                                     void (*progress)(int, const char*, void*), void* progress_user) try {
+    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
+    if (!SafeBookId(account_id) || !account_id.starts_with("MP_WXS_") || article.review_id.empty() ||
+        article.review_id.size() >= 192 ||
+        !std::all_of(article.review_id.begin(), article.review_id.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '_' || c == '-' || c == '~';
+        })) {
+        ESP_LOGW("WeRead", "article open rejected: invalid IDs");
+        return Error::kInvalidBook;
+    }
+    const int64_t started_us = esp_timer_get_time();
+    ESP_LOGI("WeRead", "article open start account=%s review=%s", account_id.c_str(), article.review_id.c_str());
+    // HTML 直接流式落盘，但 TLS、接收队列与图片处理仍需工作内存。
+    FirmwareMemoryDemand memory_demand(kFirmwarePsramReserveBytes);
+    std::unique_lock<std::mutex> lock(download_mutex, std::try_to_lock);
+    if (!lock) {
+        ESP_LOGW("WeRead", "article open rejected: another download is active review=%s", article.review_id.c_str());
+        return Error::kBusy;
+    }
+
+    WeReadStore store;
+    const std::string destination = store.ArticleEpubPath(account_id, article.review_id);
+    if (destination.empty()) {
+        ESP_LOGW("WeRead", "article open rejected: cache path invalid review=%s", article.review_id.c_str());
+        return Error::kInvalidBook;
+    }
+    const std::string account_dir = std::string(SD_PATH_WEREAD_BOOKS) + "/Articles/" + account_id;
+    const std::string articles_dir = std::string(SD_PATH_WEREAD_BOOKS) + "/Articles";
+    SdAccessTransaction access;
+    if (!access || !store.EnsureStore() || !SdEnsureDir(articles_dir.c_str()) ||
+        !SdEnsureDir(account_dir.c_str())) {
+        ESP_LOGE("WeRead", "article cache directory setup failed account=%s", account_id.c_str());
+        return Error::kStorage;
+    }
+
+    auto valid_epub = [](const char* path) {
+        SdAccessTransaction transaction;
+        if (!transaction) return false;
+        struct stat st{};
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        EpubDocument epub;
+        return epub.Open(path, false) && epub.SpineCount() > 0;
+    };
+    if (valid_epub(destination.c_str())) {
+        ESP_LOGI("WeRead", "article cache hit review=%s bytes=%u", article.review_id.c_str(),
+                 static_cast<unsigned>(FileSize(destination.c_str())));
+        if (progress) progress(100, "正在打开本地文章缓存", progress_user);
+        return Error::kNone;
+    }
+    ESP_LOGI("WeRead", "article cache miss or invalid review=%s", article.review_id.c_str());
+
+    TempFile html_temp{destination + ".html.part"};
+    TempFile xhtml_temp{destination + ".xhtml.part"};
+    TempFile epub_temp{destination + ".part"};
+    remove(html_temp.path.c_str());
+    remove(xhtml_temp.path.c_str());
+    remove(epub_temp.path.c_str());
+    auto report = [&](int pct, const char* status) { if (progress) progress(pct, status, progress_user); };
+    report(3, "正在获取文章正文");
+
+    const std::string content_path = "/web/mp/content?reviewId=" + UrlEncode(article.review_id);
+    std::string response;
+    int status = 0;
+    bool fetched = Request("GET", content_path, {}, response, status, false, nullptr,
+                           html_temp.path.c_str(), true);
+    ESP_LOGI("WeRead", "article content response review=%s transport=%d status=%d bytes=%u error=%d",
+             article.review_id.c_str(), fetched ? 1 : 0, status,
+             static_cast<unsigned>(FileSize(html_temp.path.c_str())), static_cast<int>(last_error_));
+    auto api_error = [&]() {
+        if (response.empty() || response.size() >= 4096 || response.front() != '{') return 0;
+        Json json(cJSON_Parse(response.c_str()), cJSON_Delete);
+        return ApiErrorCode(json.get());
+    };
+    if (fetched && (status == 401 || api_error() == -2012)) {
+        ESP_LOGW("WeRead", "article content session renewal requested review=%s status=%d",
+                 article.review_id.c_str(), status);
+        response.clear();
+        remove(html_temp.path.c_str());
+        if (!RenewSession()) {
+            ClearSession();
+            ESP_LOGE("WeRead", "article content session renewal failed review=%s", article.review_id.c_str());
+            return Error::kSessionExpired;
+        }
+        fetched = Request("GET", content_path, {}, response, status, false, nullptr,
+                          html_temp.path.c_str(), true);
+        ESP_LOGI("WeRead", "article content retry review=%s transport=%d status=%d bytes=%u error=%d",
+                 article.review_id.c_str(), fetched ? 1 : 0, status,
+                 static_cast<unsigned>(FileSize(html_temp.path.c_str())), static_cast<int>(last_error_));
+    }
+    if (!fetched || status != 200) {
+        if (status == 401 || api_error() == -2012) {
+            ClearSession();
+            ESP_LOGE("WeRead", "article content session expired review=%s status=%d", article.review_id.c_str(), status);
+            return Error::kSessionExpired;
+        }
+        ESP_LOGE("WeRead", "article content request failed review=%s status=%d error=%d",
+                 article.review_id.c_str(), status, static_cast<int>(last_error_));
+        return last_error_ == Error::kNone ? Error::kNetwork : last_error_;
+    }
+    if (api_error() != 0) {
+        if (api_error() == -2012) {
+            ClearSession();
+            ESP_LOGE("WeRead", "article content session expired review=%s", article.review_id.c_str());
+            return Error::kSessionExpired;
+        }
+        ESP_LOGW("WeRead", "article content API rejected request review=%s api_error=%d",
+                 article.review_id.c_str(), api_error());
+        return Error::kApiRejected;
+    }
+    ESP_LOGI("WeRead", "article HTML received review=%s bytes=%u", article.review_id.c_str(),
+             static_cast<unsigned>(FileSize(html_temp.path.c_str())));
+    report(18, "正在整理文章和图片");
+
+    std::string manifest = "<item id=\"article\" href=\"article.xhtml\" media-type=\"application/xhtml+xml\"/>";
+    struct ArticleImage {
+        TempFile file;
+        std::string href;
+        std::string media_type;
+    };
+    std::vector<ArticleImage> images;
+    std::unordered_map<std::string, std::string> image_cache;
+    size_t image_seen = 0;
+    size_t image_failed = 0;
+    const std::string referer = "https://weread.qq.com/web/mp/reader/" + UrlEncode(account_id);
+    std::unique_ptr<FILE, decltype(&fclose)> html(fopen(html_temp.path.c_str(), "rb"), fclose);
+    std::unique_ptr<FILE, decltype(&fclose)> xhtml(fopen(xhtml_temp.path.c_str(), "wb"), fclose);
+    if (!html || !xhtml) {
+        ESP_LOGE("WeRead", "article conversion files unavailable review=%s", article.review_id.c_str());
+        return Error::kStorage;
+    }
+    auto resolve_image = [&](const std::string& raw_url, std::string& local_href) {
+        const size_t image_index = image_seen++;
+        std::string url = raw_url;
+        if (url.starts_with("//")) url = "https:" + url;
+        if (!url.starts_with("https://")) {
+            ++image_failed;
+            ESP_LOGW("WeRead", "article image skipped review=%s index=%u reason=invalid_url",
+                     article.review_id.c_str(), static_cast<unsigned>(image_index));
+            return false;
+        }
+        if (const auto cached = image_cache.find(url); cached != image_cache.end()) {
+            local_href = cached->second;
+            return true;
+        }
+        if (images.size() >= 64) {
+            ++image_failed;
+            ESP_LOGW("WeRead", "article image skipped review=%s index=%u reason=image_limit",
+                     article.review_id.c_str(), static_cast<unsigned>(image_index));
+            return false;
+        }
+        const std::string temp_path = destination + ".img-" + std::to_string(image_index) + ".part";
+        TempFile image_temp{temp_path};
+        bool downloaded = false;
+        for (int attempt = 1; attempt <= 2 && !downloaded; ++attempt) {
+            downloaded = DownloadImage(url, referer.c_str(), image_temp.path.c_str());
+            if (!downloaded && last_error_ == Error::kNetwork && attempt < 2)
+                vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        ImageFormat format{};
+        const bool format_valid = downloaded && DetectImageFormat(image_temp.path.c_str(), format);
+        if (!downloaded || !format_valid) {
+            ++image_failed;
+            ESP_LOGW("WeRead", "article image skipped review=%s index=%u reason=%s error=%d",
+                     article.review_id.c_str(), static_cast<unsigned>(image_index),
+                     downloaded ? "invalid_format" : "download_failed", static_cast<int>(last_error_));
+            return false;
+        }
+        local_href = "images/article-" + std::to_string(images.size()) + "." + format.extension;
+        image_cache.emplace(url, local_href);
+        images.push_back({std::move(image_temp), local_href, format.media_type});
+        ESP_LOGD("WeRead", "article image saved review=%s index=%u format=%s",
+                 article.review_id.c_str(), static_cast<unsigned>(image_index), format.extension);
+        return true;
+    };
+    ChapterXhtmlSanitizer sanitizer(html.get(), xhtml.get(), article.title, resolve_image, true);
+    const bool converted = sanitizer.Convert();
+    xhtml.reset();
+    html.reset();
+    if (!converted) {
+        ESP_LOGE("WeRead", "article HTML conversion failed review=%s reason=%s body_found=%d html_bytes=%u oversized_tags=%u images=%u image_failures=%u",
+                 article.review_id.c_str(), sanitizer.FailureReason(), sanitizer.ArticleBodyFound() ? 1 : 0,
+                 static_cast<unsigned>(FileSize(html_temp.path.c_str())), sanitizer.OversizedTagCount(),
+                 static_cast<unsigned>(images.size()), static_cast<unsigned>(image_failed));
+        return Error::kContentInvalid;
+    }
+    ESP_LOGI("WeRead", "article HTML converted review=%s oversized_tags=%u images_seen=%u images_saved=%u images_skipped=%u",
+             article.review_id.c_str(), sanitizer.OversizedTagCount(),
+             static_cast<unsigned>(image_seen), static_cast<unsigned>(images.size()),
+             static_cast<unsigned>(image_failed));
+    for (size_t i = 0; i < images.size(); ++i) {
+        manifest += "<item id=\"image" + std::to_string(i) + "\" href=\"" + images[i].href +
+                    "\" media-type=\"" + images[i].media_type + "\"/>";
+    }
+
+    report(72, "正在生成文章 EPUB");
+    Archive archive;
+    const auto title_xml = Xml(article.title);
+    const std::string container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+        "<rootfiles><rootfile full-path=\"book.opf\" media-type=\"application/oebps-package+xml\"/>"
+        "</rootfiles></container>";
+    const std::string opf = "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" "
+        "unique-identifier=\"uid\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+        "<dc:identifier id=\"uid\">" + Xml(article.review_id) + "</dc:identifier><dc:title>" +
+        title_xml + "</dc:title><dc:creator>微信公众号</dc:creator><dc:language>zh</dc:language>"
+        "</metadata><manifest>" + manifest + "<item id=\"nav\" properties=\"nav\" href=\"nav.xhtml\" "
+        "media-type=\"application/xhtml+xml\"/><item id=\"style\" href=\"styles.css\" "
+        "media-type=\"text/css\"/></manifest><spine><itemref idref=\"article\"/></spine></package>";
+    if (!archive.Begin(epub_temp.path.c_str()) || !archive.Add("mimetype", "application/epub+zip") ||
+        !archive.Add("META-INF/container.xml", container) || !archive.Add("book.opf", opf) ||
+        !archive.Add("styles.css", "body { line-height: 1.7; } img { max-width: 100%; height: auto; }") ||
+        !archive.Add("nav.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\" "
+                     "xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>目录</title></head>"
+                     "<body><nav epub:type=\"toc\"><ol><li><a href=\"article.xhtml\">" + title_xml +
+                     "</a></li></ol></nav></body></html>") ||
+        !archive.AddFile("article.xhtml", xhtml_temp.path.c_str())) {
+        ESP_LOGE("WeRead", "article EPUB packaging failed review=%s", article.review_id.c_str());
+        return Error::kStorage;
+    }
+    for (const auto& image : images) {
+        if (!archive.AddFile(image.href, image.file.path.c_str())) {
+            ESP_LOGE("WeRead", "article EPUB image packaging failed review=%s href=%s",
+                     article.review_id.c_str(), image.href.c_str());
+            return Error::kStorage;
+        }
+    }
+    if (!archive.Close()) {
+        ESP_LOGE("WeRead", "article EPUB archive close failed review=%s", article.review_id.c_str());
+        return Error::kStorage;
+    }
+
+    report(92, "正在校验文章缓存");
+    EpubDocument epub;
+    if (!epub.Open(epub_temp.path.c_str(), false) || epub.SpineCount() == 0) {
+        ESP_LOGE("WeRead", "article EPUB validation failed review=%s bytes=%u",
+                 article.review_id.c_str(), static_cast<unsigned>(FileSize(epub_temp.path.c_str())));
+        return Error::kProtocol;
+    }
+    epub.Close();
+    if (!store.AtomicReplace(epub_temp.path, destination)) {
+        ESP_LOGE("WeRead", "article EPUB install failed review=%s", article.review_id.c_str());
+        return Error::kStorage;
+    }
+    ESP_LOGI("WeRead", "article open ready review=%s bytes=%u elapsed_ms=%lld images=%u skipped=%u",
+             article.review_id.c_str(), static_cast<unsigned>(FileSize(destination.c_str())),
+             static_cast<long long>((esp_timer_get_time() - started_us) / 1000),
+             static_cast<unsigned>(images.size()), static_cast<unsigned>(image_failed));
+    report(100, "文章缓存完成");
+    return Error::kNone;
+} catch (const std::bad_alloc&) {
+    ESP_LOGE("WeRead", "article open failed: out of memory account=%s review=%s",
+             account_id.c_str(), article.review_id.c_str());
     return Error::kUnavailable;
 }
 } // namespace reader::weread

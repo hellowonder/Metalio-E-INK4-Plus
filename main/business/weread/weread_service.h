@@ -2,6 +2,7 @@
 
 #include "weread_store.h"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,9 @@ enum class Error {
     kInvalidBook,
     kUnavailable,
     kUnsupportedContent,
+    kApiRejected,
+    kContentInvalid,
+    kBusy,
 };
 
 /** 二维码登录轮询的状态。 */
@@ -54,6 +58,14 @@ public:
 
     /** 从远端同步书架并更新本地缓存。 */
     virtual bool SyncShelf(std::vector<RemoteBook>& out, Error& error) = 0;
+
+    /** 获取指定公众号的一页文章目录。 */
+    virtual bool ListArticles(const std::string& account_id, uint32_t offset,
+                              std::vector<RemoteArticle>& out, uint32_t& next_offset, Error& error) = 0;
+
+    /** 下载公众号文章并原子缓存为 EPUB；只能由后台 worker 调用。 */
+    virtual Error DownloadArticle(const std::string& account_id, const RemoteArticle& article,
+                                  void (*progress)(int, const char*, void*), void* progress_user) = 0;
 
     /** 下载并安装 EPUB；可选回调报告本次下载阶段的 0..100%，只能由 worker 调用。 */
     virtual Error DownloadBook(const RemoteBook& book, void (*progress)(int, void*) = nullptr,
@@ -87,6 +99,10 @@ public:
 
     /** 请求远端书架并写入本地缓存。 */
     bool SyncShelf(std::vector<RemoteBook>& out, Error& error) override;
+    bool ListArticles(const std::string& account_id, uint32_t offset,
+                      std::vector<RemoteArticle>& out, uint32_t& next_offset, Error& error) override;
+    Error DownloadArticle(const std::string& account_id, const RemoteArticle& article,
+                          void (*progress)(int, const char*, void*), void* progress_user) override;
 
     /** 请求指定书籍的远端阅读进度。 */
     bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) override;
@@ -103,6 +119,9 @@ public:
     Error LastError() const { return last_error_; }
 
 private:
+    // 列表响应解析期间保留 JSON 树；和下载串行，避免重叠的 TLS 工作集。
+    static std::mutex operation_mutex_;
+
     /** 执行一个 HTTP 请求，必要时载入会话并统一设置请求头。 */
     bool Request(const char* method, const std::string& path, const std::string& body,
                  std::string& response, int& status, bool allow_unauthenticated = false,

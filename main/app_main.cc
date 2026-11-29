@@ -19,7 +19,9 @@
 #define TAG "Main"
 
 extern "C" void app_main(void) {
-    // SDK 调频配置会随屏幕刷新频繁打印，默认仅保留该模块的告警和错误。
+    // Default to warnings globally; keep WeRead diagnostics at info level.
+    esp_log_level_set("*", ESP_LOG_WARN);
+    esp_log_level_set("WeRead", ESP_LOG_INFO);
     esp_log_level_set("pm", ESP_LOG_WARN);
     SdAccessConfigureCacheRelease(ClearListThumbnailCache);
     PowerLifecycleInit();

@@ -35,6 +35,7 @@
 #include "ui/apps/book/settings/book_ttf_panel.h"
 #include "ui/apps/book/shelf/book_shelf_ops.h"
 #include "ui/common/widgets/screen_common.h"
+#include "ui/common/widgets/screen_text.h"
 #include "ui/common/widgets/ime/zh_CN/screen_pinyin_input.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
 #include "ui/common/drawing/ui_theme.h"
@@ -50,6 +51,46 @@ static lv_obj_t* s_search_panel = nullptr;
 static lv_obj_t* s_search_input = nullptr;
 static lv_obj_t* s_search_clear = nullptr;
 static lv_obj_t* s_search_keyboard = nullptr;
+
+enum class WeReadIcon : uintptr_t { Newspaper, Downloaded, Download };
+
+static void DrawWeReadIcon(lv_event_t* event) {
+    auto* label = static_cast<lv_obj_t*>(lv_event_get_target(event));
+    lv_area_t area;
+    lv_obj_get_coords(label, &area);
+    const int size = lv_area_get_height(&area);
+    const auto icon = static_cast<WeReadIcon>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
+    lv_draw_line_dsc_t line;
+    lv_draw_line_dsc_init(&line);
+    line.width = std::max(1, size / 10);
+    line.color = UiColorForeground();
+    auto stroke = [&](int x, int y, int end_x, int end_y) {
+        line.p1 = {area.x1 + size * x / 20, area.y1 + size * y / 20};
+        line.p2 = {area.x1 + size * end_x / 20, area.y1 + size * end_y / 20};
+        lv_draw_line(lv_event_get_layer(event), &line);
+    };
+    stroke(2, 2, 17, 2);
+    stroke(17, 2, 17, 17);
+    stroke(17, 17, 2, 17);
+    stroke(2, 17, 2, 2);
+    if (icon == WeReadIcon::Newspaper) {
+        stroke(5, 6, 14, 6);
+        stroke(5, 10, 8, 10);
+        stroke(5, 13, 8, 13);
+        stroke(11, 10, 14, 10);
+        stroke(11, 13, 14, 13);
+    } else {
+        stroke(5, 2, 5, 17);
+        if (icon == WeReadIcon::Downloaded) {
+            stroke(7, 10, 10, 13);
+            stroke(10, 13, 15, 7);
+        } else {
+            stroke(11, 5, 11, 13);
+            stroke(8, 10, 11, 13);
+            stroke(11, 13, 14, 10);
+        }
+    }
+}
 
 static void RefreshShelfSearchClear() {
     if (!s_search_clear || !s_search_input) {
@@ -755,6 +796,17 @@ void RenderBookshelfPage() {
             lv_obj_set_pos(cover, 0, circle_inset);
             auto* title = lv_obj_get_child(cell, 1);
             lv_obj_set_height(title, Book_ItemFont()->line_height);
+            const auto& info = st.shelf.books[i];
+            if (info.source == BookSource::kWeRead) {
+                const auto icon = info.source_id.starts_with("MP_WXS_") ? WeReadIcon::Newspaper :
+                                  info.file_size > 0 ? WeReadIcon::Downloaded : WeReadIcon::Download;
+                const int inset = Book_ItemFont()->line_height + UiSx(3);
+                lv_obj_set_style_pad_left(title, inset, 0);
+                lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_LEFT, 0);
+                lv_label_set_text(title, ScreenEllipsizeText(info.title, Book_ItemFont(), cell_w - inset).c_str());
+                lv_obj_add_event_cb(title, DrawWeReadIcon, LV_EVENT_DRAW_POST,
+                                    reinterpret_cast<void*>(static_cast<uintptr_t>(icon)));
+            }
             lv_obj_set_pos(title, 0, circle_inset + cover_h + UiSy(6) + (front_h - Book_ItemFont()->line_height) / 2);
         }
     }

@@ -18,7 +18,7 @@ enum class BookFormat : uint8_t {
 };
 
 /** @brief 书籍内容的来源，用于区分本地文件与远端书库缓存。 */
-enum class BookSource : uint8_t { kLocal = 0, kWeRead = 1 };
+enum class BookSource : uint8_t { kLocal = 0, kWeRead = 1, kWeReadArticle = 2 };
 
 enum class ContentKind : uint8_t {
     kText = 0,
@@ -34,6 +34,7 @@ struct BookInfo {
     int64_t mtime = 0;  // 文件修改时间（秒），书库列表按最新优先排序
     BookSource source = BookSource::kLocal;
     std::string source_id;  // 远端来源书籍 ID，例如微信读书 bookId
+    std::string source_parent_id;  // 来源分组 ID；用于公众号文章等嵌套内容
 };
 
 // 章节/正文中的一段内容：纯文本或图片（EPUB 内路径 / 外部文件路径）

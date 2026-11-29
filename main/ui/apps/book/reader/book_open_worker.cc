@@ -1,5 +1,6 @@
 
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -44,6 +45,7 @@
 #include "ui/apps/book/shelf/book_home.h"
 #include "ui/apps/book/weread/weread_status_screen.h"
 #include "ui/apps/book/weread/weread_shelf_screen.h"
+#include "ui/apps/book/weread/weread_articles_screen.h"
 #include "ui/common/widgets/screen_common.h"
 #include "ui/common/runtime/modal.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
@@ -183,6 +185,11 @@ void OpenBookWorker(void* arg) {
         const uint32_t token_now = st.reader.open_token.load();
         ESP_LOGI(TAG, "book_open worker start token=%u fmt=%d ", static_cast<unsigned>(ctx->token),
                  static_cast<int>(ctx->info.format));
+        if (ctx->info.source == BookSource::kWeReadArticle) {
+            ESP_LOGI("WeRead", "article reader open start account=%s review=%s title_bytes=%u",
+                     ctx->info.source_parent_id.c_str(), ctx->info.source_id.c_str(),
+                     static_cast<unsigned>(ctx->info.title.size()));
+        }
 
         if (st.reader.session == nullptr) {
             ESP_LOGE(TAG, "book_open skip: session null");
@@ -199,17 +206,39 @@ void OpenBookWorker(void* arg) {
                     progress_user);
                 if (prepare_error != reader::weread::Error::kNone) {
                     ctx->failure_message = reader::weread::ErrorText(prepare_error);
-                    ESP_LOGW(TAG, "WeRead preparation failed id=%s error=%d",
+                    ESP_LOGW("WeRead", "book preparation failed id=%s error=%d",
                              ctx->info.source_id.c_str(), static_cast<int>(prepare_error));
+                }
+            } else if (ctx->info.source == BookSource::kWeReadArticle) {
+                const auto prepare_error = reader::weread::PrepareReaderArticle(
+                    ctx->info,
+                    [](int percent, const char* status, void* user) {
+                        OnOpenProgress(std::clamp(percent, 0, 100) * 72 / 100, status, user);
+                    },
+                    progress_user);
+                if (prepare_error != reader::weread::Error::kNone) {
+                    ctx->failure_message = reader::weread::ErrorText(prepare_error);
+                    ESP_LOGW("WeRead", "article preparation failed id=%s error=%d",
+                             ctx->info.source_id.c_str(), static_cast<int>(prepare_error));
+                } else {
+                    ESP_LOGI("WeRead", "article preparation complete id=%s path=%s",
+                             ctx->info.source_id.c_str(), ctx->info.path.c_str());
                 }
             }
             if (ctx->failure_message.empty()) {
                 st.reader.session->SetProgressSavedObserver(
                     ctx->info.source == BookSource::kWeRead ? reader::weread::OnProgressSaved : nullptr, nullptr);
                 st.reader.session->SetOpenProgressRange(
-                    ctx->info.source == BookSource::kWeRead ? 72 : 0, 100);
+                    (ctx->info.source == BookSource::kWeRead || ctx->info.source == BookSource::kWeReadArticle)
+                        ? 72 : 0,
+                    100);
                 st.reader.session->SetOpenProgress(OnSessionOpenProgress, progress_user);
                 ok = st.reader.session->Open(ctx->info);
+                if (ctx->info.source == BookSource::kWeReadArticle) {
+                    ESP_LOGI("WeRead", "article reader parse result review=%s opened=%d error=%d",
+                             ctx->info.source_id.c_str(), ok ? 1 : 0,
+                             static_cast<int>(st.reader.session->Error()));
+                }
                 st.reader.session->SetOpenProgress(nullptr, nullptr);
                 st.reader.session->SetOpenProgressRange(0, 100);
                 if (ok && ctx->info.source == BookSource::kWeRead) {
@@ -247,7 +276,9 @@ void BackToLibraryAsync(void* /*user_data*/) {
     CancelDetailCoverLoad();
     // Create / CreateBookshelf 统一收尾正文 session / SD 字库（含 opening 中途离开的 deferred）。
     // detail_scr / cover 由详情屏 LV_EVENT_DELETE 清理，勿在此 Reset。
-    if (Book_State().shelf.back_root == BookUiState::NavRoot::kWeReadShelf) {
+    if (Book_State().shelf.back_root == BookUiState::NavRoot::kWeReadArticles) {
+        ScreenLoadReplace(CreateWeReadArticlesScreenFromState());
+    } else if (Book_State().shelf.back_root == BookUiState::NavRoot::kWeReadShelf) {
         ScreenLoadReplace(CreateWeReadShelfScreen());
     } else if (Book_State().shelf.back_root == BookUiState::NavRoot::kShelf) {
         ScreenLoadReplace(CreateBookshelfScreen());
@@ -270,8 +301,16 @@ void OpenDetailAsync(void* user_data) {
         return;
     }
     st.shelf.selected = index;
+    const auto& info = st.shelf.books[static_cast<size_t>(index)];
+    if (info.source == BookSource::kWeRead && info.source_id.starts_with("MP_WXS_")) {
+        st.shelf.back_root = BookUiState::NavRoot::kWeReadShelf;
+        st.shelf.we_read_article_account_id = info.source_id;
+        st.shelf.we_read_article_account_title = info.title;
+        ScreenLoadReplace(CreateWeReadArticlesScreen(info.source_id.c_str(), info.title.c_str()));
+        return;
+    }
     const char* screen = VkKey_ActiveScreen();
-    if (st.shelf.books[static_cast<size_t>(index)].source == BookSource::kWeRead) {
+    if (info.source == BookSource::kWeRead) {
         st.shelf.back_root = BookUiState::NavRoot::kWeReadShelf;
     } else if (screen != nullptr && std::strcmp(screen, kScreenBookshelf) == 0) {
         st.shelf.back_root = BookUiState::NavRoot::kShelf;

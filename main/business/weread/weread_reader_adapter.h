@@ -10,6 +10,9 @@ using PrepareProgressFn = void (*)(int percent, const char* message, void* user)
 /** @brief 后台准备微信读书缓存、获取远端进度；成功后可交给普通 BookSession::Open。 */
 Error PrepareReaderBook(BookInfo& info, PrepareProgressFn progress = nullptr, void* user = nullptr);
 
+/** @brief 确保公众号文章 EPUB 已缓存；不请求或上报微信读书阅读进度。 */
+Error PrepareReaderArticle(BookInfo& info, PrepareProgressFn progress = nullptr, void* user = nullptr);
+
 /** @brief 本地 EPUB 打开后应用比本地 POS 更新的远端阅读位置。 */
 bool ApplyRemoteProgress(BookSession& session);
 

@@ -24,6 +24,12 @@ struct RemoteBook {
     uint32_t read_update_time = 0;
 };
 
+struct RemoteArticle {
+    std::string review_id;
+    std::string title;
+    uint32_t create_time = 0;
+};
+
 struct RemoteProgress {
     std::string chapter_uid;
     uint32_t chapter_offset = 0;
@@ -64,6 +70,13 @@ public:
 
     /** @brief 删除指定书籍的离线 EPUB、封面缓存及独立缓存目录。 */
     bool ClearBookCache(const RemoteBook& book) const;
+
+    /** 读取或原子保存指定公众号的文章目录缓存。 */
+    bool LoadArticles(const std::string& account_id, std::vector<RemoteArticle>& out) const;
+    bool SaveArticles(const std::string& account_id, const std::vector<RemoteArticle>& articles) const;
+
+    /** 返回文章 EPUB 缓存路径；account/review IDs 不安全时返回空字符串。 */
+    std::string ArticleEpubPath(const std::string& account_id, const std::string& review_id) const;
 
     /**
      * @brief 根据书名和 ID 生成 EPUB 目标路径；本方法不下载或写入文件。

@@ -468,6 +468,9 @@ void BookHomeSnapshotNoteOpenedBook(const char* book_abs_path) {
 }
 
 void BookHomeSnapshotNoteOpenedBook(const char* book_abs_path, BookSource source, const char* source_id) {
+    if (source == BookSource::kWeReadArticle) {
+        return;
+    }
     std::string encoded;
     std::string relative;
     if (!EncodeRecentRecord(book_abs_path, source, source_id, encoded, relative)) {

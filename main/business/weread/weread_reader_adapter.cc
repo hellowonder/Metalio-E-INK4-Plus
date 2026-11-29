@@ -247,6 +247,54 @@ Error PrepareReaderBook(BookInfo& info, PrepareProgressFn progress, void* user) 
     return Error::kNone;
 }
 
+Error PrepareReaderArticle(BookInfo& info, PrepareProgressFn progress, void* user) {
+    if (info.source != BookSource::kWeReadArticle || info.source_parent_id.empty() || info.source_id.empty()) {
+        ESP_LOGW(kTag, "article prepare rejected: incomplete source metadata");
+        return Error::kInvalidBook;
+    }
+    WeReadStore store;
+    const std::string path = store.ArticleEpubPath(info.source_parent_id, info.source_id);
+    if (path.empty()) {
+        ESP_LOGW(kTag, "article prepare rejected: invalid cache path account=%s review=%s",
+                 info.source_parent_id.c_str(), info.source_id.c_str());
+        return Error::kInvalidBook;
+    }
+    auto valid_cached = [&]() {
+        SdAccessTransaction access;
+        if (!access) return false;
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        EpubDocument epub;
+        return epub.Open(path.c_str(), false) && epub.SpineCount() > 0;
+    };
+    const bool cache_valid = valid_cached();
+    ESP_LOGI(kTag, "article prepare cache_check account=%s review=%s valid=%d",
+             info.source_parent_id.c_str(), info.source_id.c_str(), cache_valid ? 1 : 0);
+    if (!cache_valid) {
+        if (progress) progress(5, "正在准备公众号文章", user);
+        WeReadService service;
+        RemoteArticle article;
+        article.review_id = info.source_id;
+        article.title = info.title;
+        const Error error = service.DownloadArticle(info.source_parent_id, article, progress, user);
+        if (error != Error::kNone) {
+            ESP_LOGW(kTag, "article prepare download failed account=%s review=%s error=%d",
+                     info.source_parent_id.c_str(), info.source_id.c_str(), static_cast<int>(error));
+            return error;
+        }
+        if (!valid_cached()) {
+            ESP_LOGE(kTag, "article prepare downloaded cache failed validation account=%s review=%s",
+                     info.source_parent_id.c_str(), info.source_id.c_str());
+            return Error::kProtocol;
+        }
+    }
+    info.path = path;
+    info.format = BookFormat::kEpub;
+    ESP_LOGI(kTag, "article prepare ready account=%s review=%s", info.source_parent_id.c_str(), info.source_id.c_str());
+    if (progress) progress(100, "文章已准备好", user);
+    return Error::kNone;
+}
+
 bool ApplyRemoteProgress(BookSession& session) {
     auto state = ActiveState(session.Info());
     if (!state) return false;

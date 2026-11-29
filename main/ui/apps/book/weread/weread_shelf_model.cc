@@ -24,7 +24,7 @@
 
 namespace reader::weread::ui {
 namespace {
-constexpr char kTag[] = "WeReadShelfModel";
+constexpr char kTag[] = "WeRead";
 
 bool IsCancelled(void* raw) {
     const auto* flag = static_cast<const std::atomic<bool>*>(raw);
@@ -62,12 +62,21 @@ std::vector<reader::book_screen::ShelfEntry> MakeEntries(
         entry.book = std::move(book);
         entries.push_back(std::move(entry));
     }
+    std::stable_partition(entries.begin(), entries.end(), [](const auto& entry) {
+        return !entry.id.starts_with("MP_WXS_");
+    });
     return entries;
 }
 }  // namespace
 
 WeReadBookModel::WeReadBookModel(reader::weread::RemoteBook book)
-    : WeReadBookModel(book, reader::weread::WeReadStore{}.LocalEpubPath(book)) {}
+    : WeReadBookModel(book, reader::weread::WeReadStore{}.LocalEpubPath(book)) {
+    if (metadata_.source_id.starts_with("MP_WXS_")) return;
+    SdAccessTransaction access;
+    struct stat file{};
+    if (access && stat(metadata_.local_path.c_str(), &file) == 0 && S_ISREG(file.st_mode) && file.st_size > 0)
+        metadata_.file_size = file.st_size;
+}
 
 WeReadBookModel::WeReadBookModel(reader::weread::RemoteBook book, std::string local_epub_path)
     : remote_(std::move(book)) {
@@ -251,9 +260,10 @@ bool WeReadShelfModel::IsCurrent(uint32_t generation) const {
 
 bool WeReadShelfModel::SetEntries(uint32_t generation,
                                   const std::vector<reader::weread::RemoteBook>& books) {
+    auto entries = MakeEntries(books);
     std::lock_guard<std::mutex> lock(mutex_);
     if (cancelled_ || generation_ != generation) return false;
-    entries_ = MakeEntries(books);
+    entries_ = std::move(entries);
     page_count_known_ = true;
     return true;
 }

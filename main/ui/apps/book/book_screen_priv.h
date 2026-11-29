@@ -79,8 +79,11 @@ struct BookUiState {
         lv_obj_t* shelf_view_cover_btn = nullptr;
         lv_obj_t* shelf_view_list_btn = nullptr;
 
-        enum class NavRoot : uint8_t { kHome = 0, kShelf, kWeReadShelf };
+        enum class NavRoot : uint8_t { kHome = 0, kShelf, kWeReadShelf, kWeReadArticles };
         NavRoot back_root = NavRoot::kHome;
+        std::string we_read_article_account_id;
+        std::string we_read_article_account_title;
+        uint32_t we_read_article_offset = 0;
 
         lv_obj_t* list_scr = nullptr;
         lv_obj_t* list_body = nullptr;

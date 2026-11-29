@@ -18,11 +18,13 @@
 
 namespace reader::weread {
 namespace {
-constexpr const char* TAG = "WeReadStore";
+constexpr const char* TAG = "WeRead";
 constexpr uint32_t kSessionMagic = 0x31525357;  // WSR1
 constexpr uint32_t kShelfMagic = 0x31425257;    // WRB1
+constexpr uint32_t kArticleMagic = 0x31415257;  // WRA1
 constexpr uint16_t kVersion = 1;
 constexpr size_t kMaxShelfRecords = 4096;
+constexpr size_t kMaxArticleRecords = 1024;
 constexpr size_t kBookIdBytes = 64;
 constexpr size_t kTitleBytes = 192;
 constexpr size_t kAuthorBytes = 96;
@@ -54,6 +56,20 @@ struct ShelfDiskRecord {
     uint32_t read_update_time;
 };
 
+struct ArticleHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t record_size;
+    uint32_t count;
+    uint32_t crc;
+};
+
+struct ArticleDiskRecord {
+    char review_id[192];
+    char title[256];
+    uint32_t create_time;
+};
+
 uint32_t Crc(const void* data, size_t size) {
     return crc32(0, static_cast<const Bytef*>(data), static_cast<uInt>(size));
 }
@@ -70,6 +86,14 @@ bool SafeBookId(const std::string& value) {
     return std::all_of(value.begin(), value.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
     });
+}
+
+bool SafeReviewId(const std::string& value) {
+    return !value.empty() && value.size() < 192 &&
+           std::all_of(value.begin(), value.end(), [](unsigned char c) {
+               return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '~';
+           });
 }
 
 /** Replace a file on FATFS, where rename(source, existing_destination) returns EEXIST. */
@@ -440,10 +464,75 @@ bool WeReadStore::ClearBookCache(const RemoteBook& book) const {
     const bool cover_ok = RemoveMatchingFiles(std::string(SD_PATH_WEREAD_STATE) + "/covers",
                                                book.book_id + "-", ".img");
     const bool directory_ok = RemoveTree(BookCacheDirectory(book.book_id));
-    const bool ok = epub_ok && cover_ok && directory_ok;
+    const std::string article_dir = std::string(SD_PATH_WEREAD_BOOKS) + "/Articles/" + book.book_id;
+    const bool article_dir_ok = RemoveTree(article_dir);
+    const std::string article_index = std::string(SD_PATH_WEREAD_STATE) + "/articles-" + book.book_id + ".bin";
+    const bool article_index_ok = unlink(article_index.c_str()) == 0 || errno == ENOENT;
+    const bool ok = epub_ok && cover_ok && directory_ok && article_dir_ok && article_index_ok;
     if (ok) ESP_LOGI(TAG, "ClearBookCache ok book=%s", book.book_id.c_str());
     else ESP_LOGW(TAG, "ClearBookCache incomplete book=%s", book.book_id.c_str());
     return ok;
+}
+
+bool WeReadStore::LoadArticles(const std::string& account_id, std::vector<RemoteArticle>& out) const {
+    out.clear();
+    if (!SafeBookId(account_id)) return false;
+    SdAccessTransaction transaction;
+    if (!transaction) return false;
+    const std::string path = std::string(SD_PATH_WEREAD_STATE) + "/articles-" + account_id + ".bin";
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return errno == ENOENT;
+    ArticleHeader header{};
+    bool ok = fread(&header, 1, sizeof(header), fp) == sizeof(header) && header.magic == kArticleMagic &&
+              header.version == kVersion && header.record_size == sizeof(ArticleDiskRecord) &&
+              header.count <= kMaxArticleRecords;
+    std::vector<ArticleDiskRecord> records;
+    if (ok) {
+        records.resize(header.count);
+        ok = header.count == 0 || fread(records.data(), sizeof(ArticleDiskRecord), header.count, fp) == header.count;
+        ok = ok && fgetc(fp) == EOF;
+    }
+    fclose(fp);
+    if (ok) ok = Crc(records.data(), records.size() * sizeof(ArticleDiskRecord)) == header.crc;
+    if (!ok) {
+        ESP_LOGW(TAG, "LoadArticles failed: invalid index account=%s", account_id.c_str());
+        return false;
+    }
+    out.reserve(records.size());
+    for (const auto& record : records) {
+        if (!memchr(record.review_id, 0, sizeof(record.review_id)) || !record.review_id[0] ||
+            !memchr(record.title, 0, sizeof(record.title)) || !SafeReviewId(record.review_id)) {
+            out.clear();
+            return false;
+        }
+        out.push_back({record.review_id, record.title, record.create_time});
+    }
+    return true;
+}
+
+bool WeReadStore::SaveArticles(const std::string& account_id, const std::vector<RemoteArticle>& articles) const {
+    if (!SafeBookId(account_id) || articles.size() > kMaxArticleRecords) return false;
+    std::vector<ArticleDiskRecord> records(articles.size());
+    for (size_t i = 0; i < articles.size(); ++i) {
+        if (!SafeReviewId(articles[i].review_id) ||
+            !CopyString(articles[i].review_id, records[i].review_id, sizeof(records[i].review_id)) ||
+            !CopyString(articles[i].title, records[i].title, sizeof(records[i].title))) return false;
+        records[i].create_time = articles[i].create_time;
+    }
+    SdAccessTransaction transaction;
+    if (!transaction || !SdEnsureAppLayout() || !SdEnsureDir(SD_PATH_WEREAD_STATE)) return false;
+    ArticleHeader header{kArticleMagic, kVersion, sizeof(ArticleDiskRecord), static_cast<uint32_t>(records.size()),
+                         Crc(records.data(), records.size() * sizeof(ArticleDiskRecord))};
+    std::vector<uint8_t> bytes(sizeof(header) + records.size() * sizeof(ArticleDiskRecord));
+    memcpy(bytes.data(), &header, sizeof(header));
+    if (!records.empty()) memcpy(bytes.data() + sizeof(header), records.data(), records.size() * sizeof(ArticleDiskRecord));
+    return WriteAtomically(std::string(SD_PATH_WEREAD_STATE) + "/articles-" + account_id + ".bin",
+                           bytes.data(), bytes.size());
+}
+
+std::string WeReadStore::ArticleEpubPath(const std::string& account_id, const std::string& review_id) const {
+    if (!SafeBookId(account_id) || !SafeReviewId(review_id)) return {};
+    return std::string(SD_PATH_WEREAD_BOOKS) + "/Articles/" + account_id + "/" + review_id + ".epub";
 }
 
 /**

@@ -8,6 +8,9 @@
 #include "sd_paths.h"
 
 #include <cJSON.h>
+#include "src/libs/thorvg/rapidjson/reader.h"
+#include <array>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 
@@ -20,6 +23,8 @@
 #include <memory>
 
 namespace reader::weread {
+std::mutex WeReadService::operation_mutex_;
+
 namespace {
 constexpr const char* TAG = "WeRead";
 constexpr const char* kHost = "https://weread.qq.com";
@@ -55,7 +60,8 @@ bool AllowedImageHost(const std::string& host) {
     const auto suffix = [&](std::string_view value) {
         return host.size() > value.size() && host.compare(host.size() - value.size(), value.size(), value) == 0;
     };
-    return host == "weread.qq.com" || suffix(".weread.qq.com") || suffix(".myqcloud.com") ||
+    return host == "weread.qq.com" || suffix(".weread.qq.com") || host == "mmbiz.qpic.cn" ||
+           suffix(".mmbiz.qpic.cn") || suffix(".myqcloud.com") ||
            suffix(".gfp.tencent-cloud.com");
 }
 
@@ -173,6 +179,95 @@ bool ValidBookId(const std::string& id) {
     });
 }
 
+bool ValidArticleId(const std::string& id) {
+    return !id.empty() && id.size() < 192 && std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '_' || c == '-' || c == '~';
+    });
+}
+
+// Read the article index in place. Ignore unrelated metadata without allocating a
+// cJSON node and copied key/value strings for every field in the response.
+struct ArticleIndexHandler : rapidjson::BaseReaderHandler<rapidjson::UTF8<>, ArticleIndexHandler> {
+    enum Node { Other, Root, Groups, Group, Subs, Sub, Review, Info };
+    std::array<Node, 32> stack{};
+    size_t depth = 0, group_begin = 0;
+    std::string_view key;
+    std::vector<RemoteArticle>& rows;
+    RemoteArticle article;
+    uint32_t group_time = 0, groups = 0;
+    int api_error = 0;
+    bool has_groups = false, wrapped = false;
+
+    explicit ArticleIndexHandler(std::vector<RemoteArticle>& result) : rows(result) {}
+    Node node() const { return depth ? stack[depth - 1] : Other; }
+    bool Key(const char* value, rapidjson::SizeType size, bool) {
+        key = {value, size};
+        return true;
+    }
+    bool container(bool object) {
+        if (depth == stack.size()) return false;
+        Node next = Other;
+        switch (node()) {
+        case Other: if (!depth && object) next = Root; break;
+        case Root: if (!object && key == "reviews") { next = Groups; has_groups = true; } break;
+        case Groups:
+            if (object) { next = Group; group_begin = rows.size(); group_time = 0; }
+            break;
+        case Group: if (!object && key == "subReviews") next = Subs; break;
+        case Subs: if (object) { next = Sub; article = {}; wrapped = false; } break;
+        case Sub:
+            if (object && key == "review") { next = Review; wrapped = true; article = {}; }
+            else if (object && !wrapped && key == "mpInfo") next = Info;
+            break;
+        case Review: if (object && key == "mpInfo") next = Info; break;
+        case Info: break;
+        }
+        stack[depth++] = next;
+        key = {};
+        return true;
+    }
+    bool StartObject() { return container(true); }
+    bool StartArray() { return container(false); }
+    bool EndArray(rapidjson::SizeType size) {
+        if (node() == Groups) groups = size;
+        --depth;
+        key = {};
+        return true;
+    }
+    bool EndObject(rapidjson::SizeType) {
+        if (node() == Sub && ValidArticleId(article.review_id)) {
+            if (article.title.empty()) article.title = "（无标题文章）";
+            rows.push_back(std::move(article));
+        } else if (node() == Group && group_time) {
+            for (size_t i = group_begin; i < rows.size(); ++i)
+                if (!rows[i].create_time) rows[i].create_time = group_time;
+        }
+        --depth;
+        key = {};
+        return true;
+    }
+    bool review() const { return node() == Review || (node() == Sub && !wrapped); }
+    bool error_key() const { return node() == Root && (key == "errcode" || key == "errCode"); }
+    bool String(const char* value, rapidjson::SizeType size, bool) {
+        if (review() && key == "reviewId" && size < 192) article.review_id.assign(value, size);
+        else if (node() == Info && key == "title") article.title.assign(value, size);
+        else if (error_key()) api_error = std::atoi(value);
+        return true;
+    }
+    bool Double(double value) {
+        if (error_key() && value >= INT32_MIN && value <= INT32_MAX) api_error = static_cast<int>(value);
+        if (key == "createTime" && value >= 0 && value <= UINT32_MAX) {
+            if (review()) article.create_time = static_cast<uint32_t>(value);
+            else if (node() == Group) group_time = static_cast<uint32_t>(value);
+        }
+        return true;
+    }
+    bool Int(int n) { return Double(n); }
+    bool Uint(unsigned n) { return Double(n); }
+    bool Int64(int64_t n) { return Double(n); }
+    bool Uint64(uint64_t n) { return Double(n); }
+};
+
 /** Recursively locate the most recent progress object matching a book ID. */
 void FindProgressObject(cJSON* node, const std::string& book_id, cJSON*& best) {
     if (cJSON_IsObject(node)) {
@@ -271,8 +366,15 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
     http->SetKeepAlive(false);
     if (!http->Open(method, std::string(kHost) + path)) {
         last_error_ = Error::kNetwork;
-        ESP_LOGW(TAG, "HTTP open failed method=%s elapsed_ms=%lld", method,
-                 static_cast<long long>((esp_timer_get_time() - started_us) / 1000));
+        constexpr uint32_t k8Bit = MALLOC_CAP_8BIT;
+        constexpr uint32_t kPsram8Bit = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+        ESP_LOGW(TAG, "HTTP open failed method=%s elapsed_ms=%lld int_free=%u int_largest=%u "
+                      "psram_free=%u psram_largest=%u", method,
+                 static_cast<long long>((esp_timer_get_time() - started_us) / 1000),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | k8Bit)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | k8Bit)),
+                 static_cast<unsigned>(heap_caps_get_free_size(kPsram8Bit)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(kPsram8Bit)));
         return false;
     }
     status = http->GetStatusCode();
@@ -296,7 +398,9 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
                  static_cast<unsigned>(body_length));
         return false;
     }
-    response.reserve(std::min<size_t>(http->GetBodyLength(), kMaxJsonBytes));
+    if (!stream_body) {
+        response.reserve(std::min<size_t>(body_length, kMaxJsonBytes));
+    }
     char chunk[1024];
     std::unique_ptr<FILE, decltype(&fclose)> epub(nullptr, fclose);
     std::unique_ptr<FILE, decltype(&fclose)> streamed(nullptr, fclose);
@@ -806,6 +910,63 @@ bool WeReadService::SyncShelf(std::vector<RemoteBook>& out, Error& error) {
     last_error_ = Error::kNone;
     ESP_LOGI(TAG, "shelf sync succeeded books=%u", static_cast<unsigned>(out.size()));
     return true;
+}
+
+bool WeReadService::ListArticles(const std::string& account_id, uint32_t offset,
+                                 std::vector<RemoteArticle>& out, uint32_t& next_offset, Error& error) try {
+    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
+    out.clear();
+    next_offset = offset;
+    error = Error::kNone;
+    if (!account_id.starts_with("MP_WXS_") || !ValidBookId(account_id)) {
+        error = last_error_ = Error::kInvalidBook;
+        return false;
+    }
+    if (!store_.LoadSession(session_) || !session_.Valid()) {
+        error = last_error_ = Error::kLoginRequired;
+        return false;
+    }
+    const std::string path = "/web/mp/articles?bookId=" + account_id + "&offset=" +
+                             std::to_string(offset);
+    std::string response;
+    int status = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!Request("GET", path, {}, response, status)) {
+            error = last_error_;
+            return false;
+        }
+        ArticleIndexHandler index(out);
+        rapidjson::Reader reader;
+        rapidjson::InsituStringStream stream(response.data());
+        ESP_LOGI(TAG, "article index parse start bytes=%u", static_cast<unsigned>(response.size()));
+        const bool parsed = status != 401 && reader.Parse<rapidjson::kParseInsituFlag>(stream, index);
+        if (status == 401 || (parsed && index.api_error == -2012)) {
+            out.clear();
+            if (!attempt && RenewSession()) continue;
+            ClearSession();
+            error = last_error_ = Error::kSessionExpired;
+            return false;
+        }
+        if (!parsed || status != 200 || index.api_error || !index.has_groups) {
+            out.clear();
+            error = last_error_ = parsed && index.api_error ? Error::kApiRejected : Error::kProtocol;
+            return false;
+        }
+        next_offset = offset + index.groups;
+        ESP_LOGI(TAG, "article index parsed groups=%u articles=%u", unsigned(index.groups), unsigned(out.size()));
+        break;
+    }
+    std::stable_sort(out.begin(), out.end(), [](const RemoteArticle& a, const RemoteArticle& b) {
+        return a.create_time > b.create_time;
+    });
+    last_error_ = Error::kNone;
+    return true;
+} catch (const std::bad_alloc&) {
+    out.clear();
+    next_offset = offset;
+    error = last_error_ = Error::kUnavailable;
+    ESP_LOGW(TAG, "article index allocation failed");
+    return false;
 }
 
 /**

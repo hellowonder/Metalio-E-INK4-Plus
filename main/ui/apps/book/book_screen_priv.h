@@ -13,6 +13,7 @@
 #include "business/reader/reader_types.h"
 #include "ui/apps/book/cover/book_cover_geometry.h"
 #include "business/reader/book_reader_prefs.h"
+#include "ui/apps/book/shelf/book_shelf_model.h"
 #include "ui/common/drawing/ui_scale.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
 
@@ -65,11 +66,20 @@ struct BookUiState {
         std::string shelf_query;  // 当前目录书名搜索关键词
         std::string shelf_dir;  // 列表模式当前目录（绝对路径）
         std::vector<BookDirEntry> shelf_entries;
+        std::vector<std::shared_ptr<reader::book_screen::IBookModel>> shelf_entry_models;
+        // 共用书架页使用的数据源；本地目录和 WeRead 均通过同一条目契约供 UI 渲染。
+        std::shared_ptr<reader::book_screen::IShelfModel> model;
+        reader::book_screen::ShelfCapabilities model_capabilities{};
+        std::string display_title;
+        std::string shelf_status_message;
+        lv_obj_t* refresh_button = nullptr;
+        lv_obj_t* (*create_login_screen)() = nullptr;
+        lv_obj_t* (*create_refresh_login_screen)() = nullptr;
         lv_obj_t* shelf_title_lbl = nullptr;
         lv_obj_t* shelf_view_cover_btn = nullptr;
         lv_obj_t* shelf_view_list_btn = nullptr;
 
-        enum class NavRoot : uint8_t { kHome = 0, kShelf };
+        enum class NavRoot : uint8_t { kHome = 0, kShelf, kWeReadShelf };
         NavRoot back_root = NavRoot::kHome;
 
         lv_obj_t* list_scr = nullptr;
@@ -87,9 +97,11 @@ struct BookUiState {
         std::vector<std::unique_ptr<RasterImage>> shelf_covers;
         // 列表/目录：无旁路时串行后台抽内嵌；token 作废翻页/离页迟到回调
         std::atomic<uint32_t> list_cover_token{0};
+        std::shared_ptr<std::atomic<bool>> list_cover_cancel;
 
         struct ListCoverPending {
             BookInfo info;
+            std::shared_ptr<reader::book_screen::IBookModel> model;
             int max_w = 0;
             int max_h = 0;
             lv_obj_t* host = nullptr;
@@ -128,6 +140,7 @@ struct BookUiState {
         lv_obj_t* title_label = nullptr;
         lv_obj_t* open_bar = nullptr;
         lv_obj_t* open_pct_lbl = nullptr;
+        lv_obj_t* open_status_lbl = nullptr;
 
         // 阅读浮层状态机（均不另开 screen）：
         // kSettings → 顶部悬浮设置卡片（盖在正文上）；kToc → 目录整页

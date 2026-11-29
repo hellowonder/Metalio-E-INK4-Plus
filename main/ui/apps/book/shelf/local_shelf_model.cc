@@ -1,0 +1,92 @@
+#include "ui/apps/book/shelf/local_shelf_model.h"
+
+#include "business/reader/book_library.h"
+#include "business/reader/book_cover_sidecar.h"
+#include "business/reader/list_thumbnail_cache.h"
+
+namespace reader::book_screen {
+namespace {
+
+class LocalBookModel final : public IBookModel {
+public:
+    explicit LocalBookModel(BookInfo info) : info_(std::move(info)) {
+        metadata_.title = info_.title;
+        metadata_.author = info_.author;
+        metadata_.local_path = info_.path;
+        metadata_.format = info_.format;
+        metadata_.file_size = info_.file_size;
+        metadata_.modified_at = info_.mtime;
+    }
+    const BookMetadata& Metadata() const override { return metadata_; }
+    ModelResult LoadCover(int width, int height, ::RasterImage& out,
+                          const std::atomic<bool>* cancelled) override {
+        if (cancelled && cancelled->load(std::memory_order_acquire))
+            return {ModelResultCode::kCancelled, "cover request cancelled"};
+        if (GetListThumbnail(info_.path.c_str(), width, height, info_.file_size, info_.mtime, out)) return {};
+        if (BookCoverLoader_LoadBookDetailCover(info_, width, height, out) && !out.empty()) {
+            CacheListThumbnail(info_.path.c_str(), width, height, info_.file_size, info_.mtime, out);
+            return {};
+        }
+        return {ModelResultCode::kUnavailable, "local thumbnail is not cached"};
+    }
+private:
+    BookInfo info_;
+    BookMetadata metadata_;
+};
+
+}  // namespace
+
+bool LocalShelfModel::Accept(const char* path, bool directory) {
+    return directory || DetectFormatByPath(path) != BookFormat::kUnknown;
+}
+
+void LocalShelfModel::RequestPage(const std::string& container_id, int page, int page_size,
+                                  const std::string& query) {
+    requested_container_ = container_id.empty() ? kDefaultBooksDir : container_id;
+    const bool searching = !query.empty();
+    const std::string root = searching ? kDefaultBooksDir : requested_container_;
+    const uint32_t revision = BookLibraryRevision();
+    const bool refresh = library_revision_ != 0 && library_revision_ != revision;
+    library_revision_ = revision;
+    directory_.Request({root}, Accept, page, page_size, refresh, nullptr, true,
+                       query, searching);
+}
+
+bool LocalShelfModel::PollPage(ShelfPage& page) {
+    SdDirectoryPage::Result result;
+    if (!directory_.Poll(result)) return false;
+    page = {};
+    page.container_id = requested_container_;
+    page.page = result.page;
+    page.ok = result.ok;
+    page.page_count_known = directory_.Counted();
+    page.page_count = directory_.Pages();
+    if (!result.ok) {
+        page.result = {ModelResultCode::kFailed, "failed to read SD card directory"};
+        return true;
+    }
+    page.result = {};
+    page.entries.reserve(result.entries.size());
+    for (const auto& item : result.entries) {
+        ShelfEntry entry;
+        entry.id = item.path;
+        entry.title = item.path.substr(item.path.find_last_of('/') + 1);
+        if (item.directory) {
+            entry.kind = ShelfEntry::Kind::kFolder;
+            entry.container_id = item.path;
+        } else {
+            BookInfo info;
+            info.path = item.path;
+            info.title = item.title.empty() ? TitleFromPath(entry.title.c_str()) : item.title;
+            info.format = DetectFormatByPath(entry.title.c_str());
+            info.file_size = item.bytes;
+            info.mtime = item.mtime;
+            entry.title = info.title;
+            entry.book = std::make_shared<LocalBookModel>(std::move(info));
+        }
+        page.entries.push_back(std::move(entry));
+    }
+    return true;
+}
+
+}  // namespace reader::book_screen

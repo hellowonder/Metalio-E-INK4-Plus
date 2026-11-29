@@ -844,6 +844,8 @@ struct BookSessionProgressWrite {
     SdAccessDeferredTransaction access;  // 排队期间阻止卸卡
     std::string path;                    // 进度记录路径
     std::string book;                    // 对应书籍路径
+    BookSource source = BookSource::kLocal;
+    std::string source_id;
     BookSessionProgressBlob blob{};          // 排队时捕获的完整快照
     std::atomic<bool> cancelled{false};  // 删除书籍后禁止已出队任务重新写回进度
 };
@@ -952,7 +954,8 @@ static void PersistProgressWrite(BookSessionProgressWrite& job) {
                 aggregate_applied = true;
             }
             stage = "recent";
-            BookHomeSnapshotNoteOpenedBook(job.book.c_str());
+            BookHomeSnapshotNoteOpenedBook(job.book.c_str(), job.source,
+                                           job.source_id.empty() ? nullptr : job.source_id.c_str());
             BookSession::ProgressPeek snapshot;
             snapshot.progress_x10 = job.blob.pct_x10;
             snapshot.reading_seconds = job.blob.reading_seconds;
@@ -995,7 +998,9 @@ static void DrainProgressWrites() {
     }
 }
 
-static bool QueueProgressWrite(const std::string& path, const std::string& book, const BookSessionProgressBlob& blob) try {
+static bool QueueProgressWrite(const std::string& path, const std::string& book,
+                               const BookSessionProgressBlob& blob, BookSource source,
+                               const std::string& source_id) try {
     auto job = std::make_unique<BookSessionProgressWrite>();
     if (!job->access) {
         errno = EBUSY;
@@ -1003,12 +1008,17 @@ static bool QueueProgressWrite(const std::string& path, const std::string& book,
     }
     job->path = path;
     job->book = book;
+    job->source = source;
+    job->source_id = source_id;
     job->blob = blob;
     std::lock_guard<std::mutex> lock(progress_write_mu);
     bool merged = false;
     for (auto& queued : progress_writes) {
         if (queued->path == path) {
             queued->blob = blob;
+            queued->book = book;
+            queued->source = source;
+            queued->source_id = source_id;
             merged = true;
             break;
         }
@@ -1323,12 +1333,14 @@ bool BookSession::SaveProgress() {
     blob.parser_version = kSourcePositionVersion;
     blob.checksum = ProgressChecksum(blob);
 #ifndef EBOOK_EMULATOR
-    const bool ok = QueueProgressWrite(path, info_.path, blob);
+    const bool ok = QueueProgressWrite(path, info_.path, blob, info_.source, info_.source_id);
 #else
     const bool ok = WriteFileAtomic(path.c_str(), reinterpret_cast<const uint8_t*>(&blob), sizeof(blob));
 #endif
     if (!ok) {
         LogProgressFailure("enqueue");
+    } else if (progress_saved_fn_ != nullptr) {
+        progress_saved_fn_(*this, progress_saved_user_);
     }
     return ok;
 }
@@ -1364,6 +1376,13 @@ uint32_t BookSession::PeekReadingSeconds(const char* book_path) {
         return 0;
     }
     return data.reading_seconds;
+}
+
+int64_t BookSession::SavedReadingPositionTime(const char* book_path) {
+    if (!book_path || !*book_path) return 0;
+    const std::string path = ProgressPath(book_path);
+    struct stat st {};
+    return !path.empty() && stat(path.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_mtime) : 0;
 }
 
 uint32_t BookSession::PeekReadingDailySeconds(const char* book_path) {
@@ -1546,12 +1565,8 @@ bool BookSession::TryLoadLegacyTxtIndex(const char* txt_path, size_t file_size) 
 }
 
 void BookSession::ReportOpenProgress(int percent) {
-    if (percent < 0) {
-        percent = 0;
-    }
-    if (percent > 100) {
-        percent = 100;
-    }
+    percent = std::clamp(percent, 0, 100);
+    percent = open_progress_start_ + percent * (open_progress_end_ - open_progress_start_) / 100;
     // 节流：至少 +10% 或到 100，避免墨水屏刷新过密
     if (last_progress_pct_ >= 0 && percent < 100 && percent < last_progress_pct_ + 10) {
         return;
@@ -4759,6 +4774,19 @@ bool BookSession::GoToReadingProgress(int progress_x10) {
         }
     }
     return pages_.Good() && GoToPage(page);
+}
+
+bool BookSession::GoToChapterProgress(int chapter, int progress_x10) {
+    if (!open_ || structure_pending_ || !IsChapteredBook() || chapter < 0 || chapter >= chapter_count_) {
+        return false;
+    }
+    if (chapter != chapter_index_ || pages_.empty()) {
+        if (!LoadChapter(chapter)) return false;
+    }
+    const int page_count = std::max(1, PageCount());
+    const int page = static_cast<int>(static_cast<int64_t>(page_count - 1) *
+                                      std::clamp(progress_x10, 0, 1000) / 1000);
+    return GoToPage(page);
 }
 
 int BookSession::ReadingProgressX10() const {

@@ -123,6 +123,12 @@ public:
         progress_user_ = user;
     }
 
+    /** @brief 将 Open 内部 0..100% 映射到更大的外层准备进度区间。 */
+    void SetOpenProgressRange(int start, int end) {
+        open_progress_start_ = std::clamp(start, 0, 100);
+        open_progress_end_ = std::clamp(end, open_progress_start_, 100);
+    }
+
     /** @brief 关闭旧会话并打开指定书籍，准备当前阅读位置；失败原因通过 Error 获取 */
     bool Open(const BookInfo& info);
 #ifndef EBOOK_EMULATOR
@@ -180,6 +186,9 @@ public:
 
     /** @brief 按千分比跳到全书位置；导航成功后由调用方保存进度。 */
     bool GoToReadingProgress(int progress_x10);
+
+    /** @brief 按远端章节及章内千分比恢复位置；只适用于已有分页结构的章节书。 */
+    bool GoToChapterProgress(int chapter, int progress_x10);
 
     /** @brief 向后翻页，必要时加载下一章；不自动保存进度。 */
     bool NextPage();
@@ -307,6 +316,9 @@ public:
     /** @brief 读取最新进度中的累计阅读秒数，无时长字段时返回零 */
     static uint32_t PeekReadingSeconds(const char* book_path);
 
+    /** @brief 返回 POS 文件修改时间（秒）；无本地进度或无法读取时返回 0。 */
+    static int64_t SavedReadingPositionTime(const char* book_path);
+
     /** @brief 读取单书今日阅读秒数，时钟无效或记录日期非今日时返回零，不改写文件 */
     static uint32_t PeekReadingDailySeconds(const char* book_path);
 
@@ -346,6 +358,13 @@ public:
      * @return 快照被接纳时返回 true；模拟器直接返回写盘结果。
      */
     bool SaveProgress();
+
+    /** @brief 设置进度快照被存储队列接纳后的观察回调；回调在调用 SaveProgress 的任务执行。 */
+    using ProgressSavedFn = void (*)(const BookSession& session, void* user);
+    void SetProgressSavedObserver(ProgressSavedFn fn, void* user) {
+        progress_saved_fn_ = fn;
+        progress_saved_user_ = user;
+    }
 
     /** @brief 浅睡卸 SD 前关书/字体相关 FILE*（保留分页与元数据） */
     void DetachSdHandles();
@@ -436,6 +455,8 @@ private:
     LayoutAnchor navigation_anchor_;                           // 已发布页面的源位置锚点
     BookSourcePosition navigation_bookmark_;                   // 导航请求对应的单个书签位置
     BookBookmarkStore bookmarks_;
+    ProgressSavedFn progress_saved_fn_ = nullptr;
+    void* progress_saved_user_ = nullptr;
 
     // 与永久索引的 6 字节行记录保持一致，可直接窗口读取。
     struct __attribute__((packed)) TxtLineRef {
@@ -541,6 +562,8 @@ private:
     OpenProgressFn progress_fn_ = nullptr;
     void* progress_user_ = nullptr;
     int last_progress_pct_ = -1;
+    int open_progress_start_ = 0;
+    int open_progress_end_ = 100;
     BookInfo info_{};
     std::string display_title_;
     std::string display_author_;

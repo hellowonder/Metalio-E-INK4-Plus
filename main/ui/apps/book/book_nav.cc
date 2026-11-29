@@ -39,6 +39,7 @@
 #include "ui/apps/book/reader/book_reader_orient.h"
 #include "ui/apps/book/reader/book_reader_overlay.h"
 #include "business/reader/book_reader_prefs.h"
+#include "business/weread/weread_reader_adapter.h"
 #include "ui/apps/book/reader/book_toc_footer.h"
 #include "ui/apps/book/settings/book_font_multi.h"
 #include "ui/apps/book/settings/book_settings_sheet.h"
@@ -387,6 +388,7 @@ bool RetireReaderSession() {
         return false;
     }
     auto* session = st.reader.session.get();
+    reader::weread::EndReaderSession(session);
     if (!ScheduleReaderSessionCleanup(session)) {
         return false;
     }
@@ -464,6 +466,7 @@ void ReleaseReaderSessionForLeave() {
     st.reader.title_label = nullptr;
     st.reader.open_bar = nullptr;
     st.reader.open_pct_lbl = nullptr;
+    st.reader.open_status_lbl = nullptr;
     st.reader.status_bar = nullptr;
     st.reader.status_overlay = nullptr;
     st.reader.status_label = nullptr;
@@ -655,6 +658,8 @@ void CancelDetailCoverLoad() {
 // 作废列表/目录封面补全；须在清槽/离页前调用。
 void CancelListCoverFill() {
     auto& st = Book_State();
+    if (st.shelf.list_cover_cancel) st.shelf.list_cover_cancel->store(true, std::memory_order_release);
+    st.shelf.list_cover_cancel.reset();
     st.shelf.list_cover_token.fetch_add(1);
     st.shelf.list_cover_pending.clear();
 }

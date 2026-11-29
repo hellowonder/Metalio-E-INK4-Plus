@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "reader_types.h"
 
 constexpr size_t kBookHomeSnapshotRecentMax = 4;         // 最近阅读 MRU 上限（首页展示前 2 本；NVS 保留 4 本供轮换）
 constexpr size_t kBookHomeSnapshotRecentDisplayMax = 2;  // 首页「最近阅读」格子数
@@ -34,6 +35,13 @@ struct BookHomeSnapshotAggregateStats {
     int finished_count = 0;
 };
 
+/** @brief 最近阅读条目；保留书籍来源以便从首页继续远端书。 */
+struct BookHomeSnapshotRecentBook {
+    std::string path;
+    BookSource source = BookSource::kLocal;
+    std::string source_id;
+};
+
 /**
  * @brief 从 NVS 灌入内存（幂等）。
  * 仅允许在内部 RAM 栈任务调用（main_task / book_prog_sync 等），禁止 LVGL 调用。
@@ -45,6 +53,7 @@ void BookHomeSnapshotHydrateFromNvs();
  * @note 由进度持久化任务调用；正式记录提交或完整临时记录确认可恢复后才视为交付。
  */
 void BookHomeSnapshotNoteOpenedBook(const char* book_abs_path);
+void BookHomeSnapshotNoteOpenedBook(const char* book_abs_path, BookSource source, const char* source_id);
 
 /** @brief 删书后调用：从 MRU 去掉该路径。落盘异步。 */
 void BookHomeSnapshotRemoveBook(const char* book_abs_path);
@@ -60,9 +69,11 @@ void BookHomeSnapshotSubtractAggregateContribution(uint32_t reading_seconds, boo
  * 不访问 SD，文件存在性在打开时由后台检查。
  */
 size_t BookHomeSnapshotLoadRecentAbsPaths(std::vector<std::string>& out);
+size_t BookHomeSnapshotLoadRecentBooks(std::vector<BookHomeSnapshotRecentBook>& out);
 
 /** @brief 仅读取内存中的最近阅读路径，不检查磁盘；无内存记录时返回空串 */
 std::string BookHomeSnapshotLoadLatestAbsPath();
+bool BookHomeSnapshotLoadLatestBook(BookHomeSnapshotRecentBook& out);
 
 /** @brief 仅读内存；未 Hydrate 则 valid=false。 */
 BookHomeSnapshotAggregateStats BookHomeSnapshotLoadAggregateStats();

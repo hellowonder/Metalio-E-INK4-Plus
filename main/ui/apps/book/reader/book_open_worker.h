@@ -4,7 +4,7 @@
 #include "business/reader/book_tap_zones.h"
 
 /** @brief 先展示加载页，再后台解析；避免点「开始阅读」后长时间无响应 */
-void ShowOpenProgress(int percent);
+void ShowOpenProgress(int percent, const char* status = nullptr);
 
 /** @brief 启动打开书籍 worker */
 void StartOpenWorker(int book_index);

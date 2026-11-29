@@ -6,6 +6,7 @@
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "ui/common/widgets/storage_error_text.h"
 #include "ui/apps/book/shelf/book_bookshelf.h"
+#include "ui/apps/book/shelf/local_shelf_model.h"
 #include "assets/lang_config.h"
 #include "assets/lang_reader.h"
 #include "assets/lang_screen.h"
@@ -226,15 +227,29 @@ bool HandleShelfSearchKey(const char* key) {
 }
 
 lv_obj_t* CreateBookshelfScreen() {
+    return CreateBookshelfScreen(std::make_shared<reader::book_screen::LocalShelfModel>(), nullptr, false);
+}
+
+lv_obj_t* CreateBookshelfScreen(std::shared_ptr<reader::book_screen::IShelfModel> model,
+                                const char* title, bool weread_shelf,
+                                lv_obj_t* (*create_login_screen)(),
+                                lv_obj_t* (*create_refresh_login_screen)()) {
     auto& st = Book_State();
     CancelShelfDirectory();
     ReleaseReaderSessionForLeave();
+    st.shelf.model = std::move(model);
+    st.shelf.model_capabilities = st.shelf.model ? st.shelf.model->Capabilities()
+                                                  : reader::book_screen::ShelfCapabilities{};
+    st.shelf.display_title = title ? title : "";
+    st.shelf.refresh_button = nullptr;
+    st.shelf.create_login_screen = create_login_screen;
+    st.shelf.create_refresh_login_screen = create_refresh_login_screen;
     st.shelf.shelf_multi = false;
     st.shelf.shelf_selected.clear();
     st.shelf.shelf_suppress_click_until_us = 0;
     st.shelf.shelf_suppress_click_idx = -1;
     st.shelf.multi_bar = nullptr;
-    st.shelf.back_root = BookUiState::NavRoot::kShelf;
+    st.shelf.back_root = weread_shelf ? BookUiState::NavRoot::kWeReadShelf : BookUiState::NavRoot::kShelf;
     CancelListCoverFill();
     st.shelf.recent_covers.clear();
     st.shelf.shelf_covers.clear();
@@ -267,12 +282,16 @@ lv_obj_t* CreateBookshelfScreen() {
                 s.shelf.shelf_title_lbl = nullptr;
                 s.shelf.shelf_view_cover_btn = nullptr;
                 s.shelf.shelf_view_list_btn = nullptr;
+                s.shelf.refresh_button = nullptr;
+                if (s.shelf.model) s.shelf.model->Cancel();
+                s.shelf.model.reset();
                 s.shelf.shelf_multi = false;
                 s.shelf.shelf_selected.clear();
                 ScreenPaintCoalesceReset(&s_shelf_check_paint);
                 s.shelf.recent_covers.clear();
                 s.shelf.shelf_covers.clear();
                 s.shelf.shelf_entries.clear();
+                s.shelf.shelf_entry_models.clear();
             }
         },
         LV_EVENT_DELETE, nullptr);
@@ -288,11 +307,14 @@ lv_obj_t* CreateBookshelfScreen() {
     }
 
     BookReaderPrefsEnsureLoaded();
-    st.shelf.shelf_view = BookReaderPrefsShelfView();
-    if (st.shelf.shelf_dir.empty() || st.shelf.shelf_dir.rfind(kDefaultBooksDir, 0) != 0) {
+    st.shelf.shelf_view = st.shelf.model_capabilities.list_view
+                              ? BookReaderPrefsShelfView() : kBookReaderShelfViewCover;
+    if (st.shelf.model_capabilities.requires_sd &&
+        (st.shelf.shelf_dir.empty() || st.shelf.shelf_dir.rfind(kDefaultBooksDir, 0) != 0)) {
         st.shelf.shelf_dir = kDefaultBooksDir;
     }
     st.shelf.shelf_entries.clear();
+    st.shelf.shelf_entry_models.clear();
     st.shelf.shelf_title_lbl = nullptr;
     st.shelf.shelf_view_cover_btn = nullptr;
     st.shelf.shelf_view_list_btn = nullptr;
@@ -374,6 +396,39 @@ lv_obj_t* CreateBookshelfScreen() {
     lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
     lv_obj_clear_flag(sep, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_move_to_index(sep, 1);
+    if (!st.shelf.model_capabilities.list_view) {
+        lv_obj_add_flag(toggle, LV_OBJ_FLAG_HIDDEN);
+        st.shelf.shelf_view_cover_btn = nullptr;
+        st.shelf.shelf_view_list_btn = nullptr;
+    }
+    if (st.shelf.model_capabilities.refresh || st.shelf.model_capabilities.login) {
+        auto* refresh = lv_button_create(header);
+        st.shelf.refresh_button = refresh;
+        lv_obj_set_size(refresh, UiSx(st.shelf.model_capabilities.login ? 120 : 78), kShelfViewBtnH);
+        lv_obj_set_style_bg_color(refresh, UiColorForeground(), 0);
+        lv_obj_set_style_bg_opa(refresh, LV_OPA_COVER, 0);
+        HapticAttachClick(refresh);
+        lv_obj_add_event_cb(refresh, [](lv_event_t*) {
+            auto& shelf = Book_State().shelf;
+            if (shelf.directory_loading) return;
+            if (shelf.model_capabilities.login && shelf.create_login_screen) {
+                ScreenLoadReplace(shelf.create_login_screen());
+                return;
+            }
+            if (!shelf.model || !shelf.model_capabilities.refresh) return;
+            shelf.shelf_status_message = "正在刷新书架…";
+            shelf.directory_loading = true;
+            shelf.directory_loading_shown = false;
+            shelf.directory_requested_us = esp_timer_get_time();
+            shelf.loaded_page = -1;
+            RequestShelfRefresh();
+        }, LV_EVENT_CLICKED, nullptr);
+        auto* refresh_label = lv_label_create(refresh);
+        lv_label_set_text(refresh_label, st.shelf.model_capabilities.login ? "登录微信读书" : "刷新书架");
+        lv_obj_set_style_text_font(refresh_label, Book_ItemFont(), 0);
+        lv_obj_set_style_text_color(refresh_label, UiColorBackground(), 0);
+        lv_obj_center(refresh_label);
+    }
 
     auto* search_row = lv_obj_create(body);
     lv_obj_remove_style_all(search_row);
@@ -466,6 +521,12 @@ lv_obj_t* CreateBookshelfScreen() {
     lv_obj_add_event_cb(s_search_input, [](lv_event_t*) { RefreshShelfSearchClear(); },
                         LV_EVENT_VALUE_CHANGED, nullptr);
     RefreshShelfSearchClear();
+    if (!st.shelf.model_capabilities.search) {
+        lv_obj_add_flag(search_row, LV_OBJ_FLAG_HIDDEN);
+        s_search_row = nullptr;
+        s_search_input = nullptr;
+        s_search_clear = nullptr;
+    }
 
     lv_obj_t* list_body = lv_obj_create(body);
     lv_obj_remove_style_all(list_body);
@@ -561,7 +622,8 @@ lv_obj_t* CreateBookshelfScreen() {
     make_multi_action(st.shelf.multi_bar, LangString_COMMON_REMOVE, OnShelfMultiRemove);
 
     // 搜索框以下可用高度：封面 3×3 / 列表行数共用
-    st.shelf.shelf_content_h = body_h - kListPad * 2 - kShelfHeaderH - kShelfSearchH - kShelfHeaderGap * 2;
+    st.shelf.shelf_content_h = body_h - kListPad * 2 - kShelfHeaderH -
+                               (st.shelf.model_capabilities.search ? kShelfSearchH : 0) - kShelfHeaderGap * 2;
     if (st.shelf.shelf_content_h < 72) {
         st.shelf.shelf_content_h = 72;
     }
@@ -619,9 +681,12 @@ void RenderBookshelfPage() {
         }
         lv_obj_clean(st.shelf.list_body);
         st.shelf.shelf_covers.clear();
-        Book_ShowMessage(st.shelf.list_body,
-                         st.shelf.directory_failed ? StorageErrorText(st.shelf.directory_error) : LangString_BOOK_LOADING,
-                         Book_ListFont());
+        const char* message = st.shelf.directory_failed
+                                 ? (!st.shelf.shelf_status_message.empty() && st.shelf.model
+                                        ? st.shelf.shelf_status_message.c_str()
+                                        : StorageErrorText(st.shelf.directory_error))
+                                 : LangString_BOOK_LOADING;
+        Book_ShowMessage(st.shelf.list_body, message, Book_ListFont());
         return;
     }
     if (st.shelf.shelf_view == kBookReaderShelfViewList) {
@@ -642,9 +707,11 @@ void RenderBookshelfPage() {
 
     if (st.shelf.books.empty()) {
         lv_obj_set_flex_flow(st.shelf.list_body, LV_FLEX_FLOW_COLUMN);
-        Book_ShowMessage(st.shelf.list_body,
-                         st.shelf.shelf_query.empty() ? LangString_BOOK_FOLDER_EMPTY : LangString_BOOK_SEARCH_EMPTY,
-                         Book_ListFont());
+        const char* empty = st.shelf.model && !st.shelf.shelf_status_message.empty()
+                                ? st.shelf.shelf_status_message.c_str()
+                                : (st.shelf.shelf_query.empty() ? LangString_BOOK_FOLDER_EMPTY
+                                                                : LangString_BOOK_SEARCH_EMPTY);
+        Book_ShowMessage(st.shelf.list_body, empty, Book_ListFont());
         if (st.shelf.list_footer != nullptr) {
             lv_label_set_text(st.shelf.list_footer, "1/1");
         }
@@ -669,9 +736,16 @@ void RenderBookshelfPage() {
         CreateShelfBase(row, cover_h + kShelfCoverCheckSize / 2);
         for (int col = 0; col < kShelfCols && row_start + col < end; ++col) {
             const int i = row_start + col;
+            std::shared_ptr<reader::book_screen::IBookModel> book_model;
+            if (i < static_cast<int>(st.shelf.shelf_entry_models.size())) {
+                auto candidate = st.shelf.shelf_entry_models[static_cast<size_t>(i)];
+                if (candidate && candidate->Metadata().source == BookSource::kWeRead)
+                    book_model = std::move(candidate);
+            }
             auto* cell = CreateBookCoverCell(row, st.shelf.books[static_cast<size_t>(i)], i, cell_w, cover_h,
-                                             st.shelf.shelf_covers, true, 0, true,
-                                             st.shelf.shelf_entries[i].kind == BookDirEntry::Kind::kFolder);
+                                             st.shelf.shelf_covers, st.shelf.model_capabilities.multi_select, 0, true,
+                                             st.shelf.shelf_entries[i].kind == BookDirEntry::Kind::kFolder,
+                                             std::move(book_model));
             lv_obj_set_style_layout(cell, LV_LAYOUT_NONE, 0);
             // The whole circle must lie inside the cell's native clip/hit bounds.
             const lv_coord_t circle_inset = kShelfCoverCheckSize / 2;

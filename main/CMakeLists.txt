@@ -308,6 +308,7 @@ file(GLOB BOOK_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/book/reader/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/book/settings/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/book/shelf/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui/apps/book/weread/*.cc"
 )
 
 file(GLOB CLOUD_SCREEN_SRCS ${APP_SOURCE_GLOB_FLAGS}
@@ -354,6 +355,7 @@ file(GLOB FEATURE_SERVICE_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/business/network/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/transfer/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/wallpaper/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/business/weread/*.cc"
 )
 
 file(GLOB UI_COMMON_SRCS ${APP_SOURCE_GLOB_FLAGS}

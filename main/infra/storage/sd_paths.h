@@ -108,6 +108,8 @@ static inline size_t SdUtf8PrefixLength(const char* text, size_t max_bytes) {
 #define SD_PATH_APP_STATE SD_PATH_SETTINGS "/apps"                 // 应用私有持久数据
 #define SD_PATH_APP_STORE_TEMP SD_PATH_TEMP "/app_store"           // 商店下载与安装工作文件
 #define SD_PATH_BOOK_STATE SD_PATH_SETTINGS "/books"               // 进度、时长与书签
+#define SD_PATH_WEREAD_STATE SD_PATH_SETTINGS "/weread"             // 微信读书会话与可重建缓存
+#define SD_PATH_WEREAD_BOOKS SD_PATH_BOOKS "/WeRead"                // 微信读书离线 EPUB
 #define SD_PATH_BOOK_TEMP SD_PATH_TEMP "/books"                    // 阅读应用缓存
 #define SD_PATH_BOOK_WORK SD_PATH_BOOK_TEMP "/work"                // 阅读会话工作文件
 #define SD_PATH_BOOK_CACHE SD_PATH_BOOK_TEMP "/cache"              // 可重建的封面和索引

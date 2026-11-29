@@ -327,6 +327,7 @@ void RenderReaderPage() {
     EpdSetContentRole(st.reader.content, EpdContentRole::Monochrome);
     st.reader.open_bar = nullptr;
     st.reader.open_pct_lbl = nullptr;
+    st.reader.open_status_lbl = nullptr;
     if (st.reader.read_chrome == BookUiState::ReadChrome::kToc) {
         s_reader_first_paint = false;
         SyncReaderAaForImmersion(false);

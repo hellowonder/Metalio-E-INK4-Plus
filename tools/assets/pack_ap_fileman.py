@@ -63,7 +63,9 @@ def pack(source: Path, output: Path, translations: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
 
     def write(name: str, content: str) -> None:
-        (output / name).write_bytes(zlib.compress(content.encode("utf-8"), 9, wbits=31))
+        compressor = zlib.compressobj(level=9, wbits=31)
+        packed = compressor.compress(content.encode("utf-8")) + compressor.flush()
+        (output / name).write_bytes(packed)
 
     write("ap_fileman.js.gz", common)
     for language, values, name in (

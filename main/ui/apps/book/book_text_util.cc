@@ -225,6 +225,7 @@ void Book_ShowMessage(lv_obj_t* parent, const char* msg, const lv_font_t* font) 
     if (parent == st.reader.content) {
         st.reader.open_bar = nullptr;
         st.reader.open_pct_lbl = nullptr;
+        st.reader.open_status_lbl = nullptr;
     }
     lv_obj_clean(parent);
     // 提示页需屏幕居中；关掉 flex，避免 START 把文案顶到上方

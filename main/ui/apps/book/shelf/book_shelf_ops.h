@@ -24,6 +24,8 @@ void UpdateShelfTitleLabel();
 
 /** @brief 重新加载当前目录条目 */
 void ReloadShelfDirListing();
+/** 请求当前抽象书架模型刷新，并启动 UI 轮询。 */
+void RequestShelfRefresh();
 
 /** @brief 确保当前目录页已请求，未就绪时返回 false */
 bool EnsureShelfDirectoryPage();

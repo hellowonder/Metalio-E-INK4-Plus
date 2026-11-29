@@ -108,12 +108,30 @@ static lv_obj_t* CreateBookHome(bool continue_latest, const std::string& resume_
 
     if (continue_latest && !ReaderWorkersBusy() && !st.reader.deferred_cleanup &&
         SdCardManager::GetInstance().IsMounted()) {
-        const std::string latest = resume_path.empty() ? BookHomeSnapshotLoadLatestAbsPath() : resume_path;
+        BookHomeSnapshotRecentBook latest_book;
+        const bool have_latest = resume_path.empty()
+                                     ? BookHomeSnapshotLoadLatestBook(latest_book)
+                                     : [&]() {
+                                           std::vector<BookHomeSnapshotRecentBook> recent;
+                                           BookHomeSnapshotLoadRecentBooks(recent);
+                                           const auto found = std::find_if(recent.begin(), recent.end(), [&](const auto& item) {
+                                               return item.path == resume_path;
+                                           });
+                                           if (found == recent.end()) {
+                                               latest_book.path = resume_path;
+                                               return !resume_path.empty();
+                                           }
+                                           latest_book = *found;
+                                           return true;
+                                       }();
+        const std::string latest = have_latest ? (resume_path.empty() ? latest_book.path : resume_path) : std::string{};
         if (!latest.empty()) {
             BookInfo info;
             info.path = latest;
             info.title = TitleFromPath(latest.c_str());
             info.format = DetectFormatByPath(latest.c_str());
+            info.source = latest_book.source;
+            info.source_id = latest_book.source_id;
             st.shelf.books = {info};
             for (size_t i = 0; i < st.shelf.books.size(); ++i) {
                 if (st.shelf.books[i].path == latest) {
@@ -193,13 +211,16 @@ static lv_obj_t* CreateBookHome(bool continue_latest, const std::string& resume_
 
     st.shelf.books.clear();
     // 首页只恢复固定数量的最近阅读，不枚举书库。
-    std::vector<std::string> recent;
-    BookHomeSnapshotLoadRecentAbsPaths(recent);
-    for (const auto& path : recent) {
+    std::vector<BookHomeSnapshotRecentBook> recent;
+    BookHomeSnapshotLoadRecentBooks(recent);
+    for (const auto& entry : recent) {
+        const auto& path = entry.path;
         BookInfo info;
         info.path = path;
         info.title = TitleFromPath(path.c_str());
         info.format = DetectFormatByPath(path.c_str());
+        info.source = entry.source;
+        info.source_id = entry.source_id;
         st.shelf.books.push_back(std::move(info));
         if (st.shelf.books.size() >= kBookHomeSnapshotRecentDisplayMax) {
             break;

@@ -248,6 +248,7 @@ void RenderTocList() {
     CancelListCoverFill();
     st.reader.open_bar = nullptr;
     st.reader.open_pct_lbl = nullptr;
+    st.reader.open_status_lbl = nullptr;
     SetReadStatusVisible(true);
     SetReadStatusCenterTitle(nullptr);
     lv_obj_clean(st.reader.content);

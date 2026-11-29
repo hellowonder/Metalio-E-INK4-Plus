@@ -22,6 +22,9 @@
 #include "ui/apps/book/cover/book_cover_workers.h"
 #include "business/reader/book_reader_prefs.h"
 #include "ui/apps/book/shelf/book_bookshelf.h"
+#include "ui/apps/book/weread/weread_status_screen.h"
+#include "ui/common/runtime/lvgl/ui_dispatch.h"
+#include "ui/common/runtime/screen_common_nav.h"
 #include "ui/common/drawing/ui_theme.h"
 
 // One-bit output needs a stippled texture to retain the reference's light gray blocks.
@@ -410,26 +413,37 @@ void RenderReadingHome() {
         make_vgap(kHomeShelfTopGap);
     }
 
-    // —— 底部「我的书架 >」——
-    lv_obj_t* shelf_btn = lv_obj_create(st.shelf.list_body);
-    lv_obj_remove_style_all(shelf_btn);
-    lv_obj_set_size(shelf_btn, content_w, kHomeShelfBtnH);
-    lv_obj_set_style_bg_color(shelf_btn, UiColorForeground(), 0);
-    lv_obj_set_style_bg_opa(shelf_btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(shelf_btn, kHomeShelfBtnRadius, 0);
-    lv_obj_add_flag(shelf_btn, LV_OBJ_FLAG_CLICKABLE);
-    Book_DisableScroll(shelf_btn);
-    HapticAttachClick(shelf_btn);
-    lv_obj_add_event_cb(shelf_btn, OnOpenShelfClicked, LV_EVENT_CLICKED, nullptr);
-
-    lv_obj_t* shelf_lbl = lv_label_create(shelf_btn);
-    char shelf_txt[64];
-    std::snprintf(shelf_txt, sizeof(shelf_txt), "%s  >", LangString_BOOK_SHELF_TITLE);
-    lv_label_set_text(shelf_lbl, shelf_txt);
-    lv_obj_set_style_text_font(shelf_lbl, list_f, 0);
-    lv_obj_set_style_text_color(shelf_lbl, UiColorBackground(), 0);
-    lv_obj_center(shelf_lbl);
-    lv_obj_clear_flag(shelf_lbl, LV_OBJ_FLAG_CLICKABLE);
+    // —— 底部书架入口：本地书架和微信读书并排 ——
+    lv_obj_t* shelf_row = lv_obj_create(st.shelf.list_body);
+    lv_obj_remove_style_all(shelf_row);
+    lv_obj_set_size(shelf_row, content_w, kHomeShelfBtnH);
+    lv_obj_set_flex_flow(shelf_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(shelf_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(shelf_row, kHomeGap, 0);
+    lv_obj_clear_flag(shelf_row, LV_OBJ_FLAG_CLICKABLE);
+    Book_DisableScroll(shelf_row);
+    auto make_shelf_button = [&](const char* text, lv_event_cb_t callback) {
+        auto* button = lv_obj_create(shelf_row);
+        lv_obj_remove_style_all(button);
+        lv_obj_set_size(button, (content_w - kHomeGap) / 2, kHomeShelfBtnH);
+        lv_obj_set_style_bg_color(button, UiColorForeground(), 0);
+        lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(button, kHomeShelfBtnRadius, 0);
+        lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+        Book_DisableScroll(button);
+        HapticAttachClick(button);
+        lv_obj_add_event_cb(button, callback, LV_EVENT_CLICKED, nullptr);
+        auto* label = lv_label_create(button);
+        lv_label_set_text(label, text);
+        lv_obj_set_style_text_font(label, list_f, 0);
+        lv_obj_set_style_text_color(label, UiColorBackground(), 0);
+        lv_obj_center(label);
+        lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE);
+    };
+    make_shelf_button(LangString_BOOK_SHELF_TITLE, OnOpenShelfClicked);
+    make_shelf_button("微信读书", [](lv_event_t*) {
+        ScreenLvAsync([](void*) { ScreenLoadReplace(CreateWeReadStatusScreen()); });
+    });
 
     ScheduleListCoverFill();
 }

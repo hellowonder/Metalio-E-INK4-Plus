@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <string>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include "infra/tasks/task_create.h"
@@ -24,6 +25,8 @@
 #include "infra/storage/sd_paths.h"
 #include "business/reader/book_cover_sidecar.h"
 #include "business/reader/reader.h"
+#include "business/weread/weread_reader_adapter.h"
+#include "business/weread/weread_error_text.h"
 #include "ui/common/drawing/adapter/lv_adapter_display.h"
 #include "ui/apps/book/book_font_runtime.h"
 #include "ui/apps/book/book_geom.h"
@@ -39,6 +42,8 @@
 #include "ui/apps/book/shelf/book_bookshelf.h"
 #include "ui/apps/book/shelf/book_detail.h"
 #include "ui/apps/book/shelf/book_home.h"
+#include "ui/apps/book/weread/weread_status_screen.h"
+#include "ui/apps/book/weread/weread_shelf_screen.h"
 #include "ui/common/widgets/screen_common.h"
 #include "ui/common/runtime/modal.h"
 #include "ui/common/runtime/input/vk_key_handler.h"
@@ -48,12 +53,14 @@
 struct OpenProgressMsg {
     uint32_t token = 0;
     int percent = 0;
+    std::string status;
 };
 
 struct OpenWorkerArg : ScreenUiCompletion {
     uint32_t token = 0;
     bool ok = false;
     BookInfo info; // 接纳时拷贝，后台结束后释放字符串再交付结果
+    std::string failure_message;
 };
 
 static std::unique_ptr<OpenWorkerArg> s_deferred_open; // 仅在UI任务持有，待机后恢复呈现
@@ -67,21 +74,26 @@ static void AsyncOpenProgress(void* user_data) {
     auto& st = Book_State();
     if (msg->token == st.reader.open_token.load() && st.reader.opening.load() && !st.reader.standby_paused &&
         st.reader.content != nullptr) {
-        ShowOpenProgress(msg->percent);
+        ShowOpenProgress(msg->percent, msg->status.c_str());
     }
     delete msg;
 }
 
-static void OnOpenProgress(int percent, void* user) {
+static void OnOpenProgress(int percent, const char* status, void* user) {
     auto* msg = new (std::nothrow) OpenProgressMsg{};
     if (!msg) {
         return;
     }
     msg->token = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(user));
     msg->percent = percent;
+    if (status) msg->status = status;
     if (!ScreenLvAsync(AsyncOpenProgress, msg)) {
         delete msg;
     }
+}
+
+static void OnSessionOpenProgress(int percent, void* user) {
+    OnOpenProgress(percent, nullptr, user);
 }
 
 static void AsyncOpenDone(void* user_data) {
@@ -98,6 +110,10 @@ static void AsyncOpenDone(void* user_data) {
     if (!msg->ok || !st.reader.session || !st.reader.session->IsOpen()) {
         EndReadingTimeTracking();
         ReleaseBookFont();
+        if (!msg->failure_message.empty()) {
+            Book_ShowMessage(st.reader.content, msg->failure_message.c_str());
+            return;
+        }
         const auto error = st.reader.session ? st.reader.session->Error() : BookReadError::kInvalidData;
         const char* message = LangString_BOOK_OPEN_FAILED_DATA;
         switch (error) {
@@ -175,9 +191,31 @@ void OpenBookWorker(void* arg) {
                      static_cast<unsigned>(token_now));
         } else {
             SdAccessPermit permit;
-            st.reader.session->SetOpenProgress(OnOpenProgress, reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->token)));
-            ok = st.reader.session->Open(ctx->info);
-            st.reader.session->SetOpenProgress(nullptr, nullptr);
+            void* progress_user = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->token));
+            if (ctx->info.source == BookSource::kWeRead) {
+                const auto prepare_error = reader::weread::PrepareReaderBook(
+                    ctx->info,
+                    [](int percent, const char* status, void* user) { OnOpenProgress(percent, status, user); },
+                    progress_user);
+                if (prepare_error != reader::weread::Error::kNone) {
+                    ctx->failure_message = reader::weread::ErrorText(prepare_error);
+                    ESP_LOGW(TAG, "WeRead preparation failed id=%s error=%d",
+                             ctx->info.source_id.c_str(), static_cast<int>(prepare_error));
+                }
+            }
+            if (ctx->failure_message.empty()) {
+                st.reader.session->SetProgressSavedObserver(
+                    ctx->info.source == BookSource::kWeRead ? reader::weread::OnProgressSaved : nullptr, nullptr);
+                st.reader.session->SetOpenProgressRange(
+                    ctx->info.source == BookSource::kWeRead ? 72 : 0, 100);
+                st.reader.session->SetOpenProgress(OnSessionOpenProgress, progress_user);
+                ok = st.reader.session->Open(ctx->info);
+                st.reader.session->SetOpenProgress(nullptr, nullptr);
+                st.reader.session->SetOpenProgressRange(0, 100);
+                if (ok && ctx->info.source == BookSource::kWeRead) {
+                    reader::weread::ApplyRemoteProgress(*st.reader.session);
+                }
+            }
             // 打开路径统一补旁路封面，供书架/详情/目录取用（失败不阻断阅读）
             if (ok && ctx->token == st.reader.open_token.load() &&
                 (ctx->info.format == BookFormat::kEbook || ctx->info.format == BookFormat::kEpub)) {
@@ -209,7 +247,9 @@ void BackToLibraryAsync(void* /*user_data*/) {
     CancelDetailCoverLoad();
     // Create / CreateBookshelf 统一收尾正文 session / SD 字库（含 opening 中途离开的 deferred）。
     // detail_scr / cover 由详情屏 LV_EVENT_DELETE 清理，勿在此 Reset。
-    if (Book_State().shelf.back_root == BookUiState::NavRoot::kShelf) {
+    if (Book_State().shelf.back_root == BookUiState::NavRoot::kWeReadShelf) {
+        ScreenLoadReplace(CreateWeReadShelfScreen());
+    } else if (Book_State().shelf.back_root == BookUiState::NavRoot::kShelf) {
         ScreenLoadReplace(CreateBookshelfScreen());
     } else {
         ScreenLoadReplace(BookScreen::Create());
@@ -231,7 +271,9 @@ void OpenDetailAsync(void* user_data) {
     }
     st.shelf.selected = index;
     const char* screen = VkKey_ActiveScreen();
-    if (screen != nullptr && std::strcmp(screen, kScreenBookshelf) == 0) {
+    if (st.shelf.books[static_cast<size_t>(index)].source == BookSource::kWeRead) {
+        st.shelf.back_root = BookUiState::NavRoot::kWeReadShelf;
+    } else if (screen != nullptr && std::strcmp(screen, kScreenBookshelf) == 0) {
         st.shelf.back_root = BookUiState::NavRoot::kShelf;
     } else {
         st.shelf.back_root = BookUiState::NavRoot::kHome;
@@ -298,7 +340,7 @@ void OnDetailStartClicked(lv_event_t* /*e*/) {
     }
 }
 
-void ShowOpenProgress(int percent) {
+void ShowOpenProgress(int percent, const char* status) {
     auto& st = Book_State();
     if (st.reader.content == nullptr) {
         return;
@@ -311,11 +353,13 @@ void ShowOpenProgress(int percent) {
     }
 
     const bool need_build = st.reader.open_bar == nullptr || !lv_obj_is_valid(st.reader.open_bar) ||
-                            st.reader.open_pct_lbl == nullptr || !lv_obj_is_valid(st.reader.open_pct_lbl);
+                            st.reader.open_pct_lbl == nullptr || !lv_obj_is_valid(st.reader.open_pct_lbl) ||
+                            st.reader.open_status_lbl == nullptr || !lv_obj_is_valid(st.reader.open_status_lbl);
 
     if (need_build) {
         st.reader.open_bar = nullptr;
         st.reader.open_pct_lbl = nullptr;
+        st.reader.open_status_lbl = nullptr;
         lv_obj_clean(st.reader.content);
         // 打开进度 UI 用书库边距；避免阅读页边距档位导致 Book_ContentWidth 溢出
         ApplyOverlayListContentPads(0);
@@ -366,12 +410,22 @@ void ShowOpenProgress(int percent) {
         lv_obj_set_style_text_align(pct, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_clear_flag(pct, LV_OBJ_FLAG_CLICKABLE);
         st.reader.open_pct_lbl = pct;
+
+        lv_obj_t* status_label = lv_label_create(panel);
+        lv_obj_set_width(status_label, Book_ContentWidth() - 16);
+        lv_label_set_long_mode(status_label, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_font(status_label, Book_ListFont(), 0);
+        lv_obj_set_style_text_color(status_label, UiColorForeground(), 0);
+        lv_obj_set_style_text_align(status_label, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_clear_flag(status_label, LV_OBJ_FLAG_CLICKABLE);
+        st.reader.open_status_lbl = status_label;
     }
 
     lv_bar_set_value(st.reader.open_bar, percent, LV_ANIM_OFF);
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%d%%", percent);
     lv_label_set_text(st.reader.open_pct_lbl, buf);
+    lv_label_set_text(st.reader.open_status_lbl, status && status[0] ? status : "正在打开书籍");
 }
 
 void StartOpenWorker(int book_index) try {
@@ -395,7 +449,7 @@ void StartOpenWorker(int book_index) try {
     st.reader.opening.store(true);
     st.reader.deferred_cleanup = false;
     st.reader.opening_format = st.shelf.books[static_cast<size_t>(book_index)].format;
-    ShowOpenProgress(0);
+    ShowOpenProgress(0, "准备打开书籍");
 
     auto ctx = std::make_unique<OpenWorkerArg>();
     ctx->apply = ApplyOpenCompletion;

@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <lvgl.h>
 #include "business/reader/reader.h"
 #include "ui/common/drawing/ui_scale.h"
+#include "ui/apps/book/shelf/book_shelf_model.h"
 
 // 源值对齐 397 book_screen；经 UiSx/UiSy 同比例到 470
 constexpr lv_coord_t kShelfMultiBtnH = UiSy(36);  // 底栏多选行（与页码同槽，不挤书籍）
@@ -35,6 +37,11 @@ bool HandleShelfSearchKey(const char* key);
 
 /** @brief 创建书架网格页 */
 lv_obj_t* CreateBookshelfScreen();
+/** 创建由指定数据模型驱动的共用书架；UI线程调用，model需覆盖页面与在途请求生命周期。 */
+lv_obj_t* CreateBookshelfScreen(std::shared_ptr<reader::book_screen::IShelfModel> model,
+                                const char* title, bool weread_shelf = false,
+                                lv_obj_t* (*create_login_screen)() = nullptr,
+                                lv_obj_t* (*create_refresh_login_screen)() = nullptr);
 
 /** @brief 渲染书架当前页 */
 void RenderBookshelfPage();

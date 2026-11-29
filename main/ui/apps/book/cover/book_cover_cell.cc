@@ -75,7 +75,8 @@ lv_obj_t* CreateCoverSlot(lv_obj_t* parent, const BookInfo& info, lv_coord_t w, 
 // 书架 / 最近阅读：封面 + 可选书名
 lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const BookInfo& info, int index, lv_coord_t cell_w, lv_coord_t cover_h,
                               std::vector<std::unique_ptr<RasterImage>>& cover_store, bool long_press_delete,
-                              lv_coord_t title_gap, bool show_title, bool directory) {
+                              lv_coord_t title_gap, bool show_title, bool directory,
+                              std::shared_ptr<reader::book_screen::IBookModel> model) {
     auto& st = Book_State();
     lv_obj_t* cell = lv_obj_create(parent);
     lv_obj_remove_style_all(cell);
@@ -99,8 +100,12 @@ lv_obj_t* CreateBookCoverCell(lv_obj_t* parent, const BookInfo& info, int index,
     bool need_embed_fill = false;
     lv_obj_t* host = CreateCoverSlot(cell, info, cell_w, cover_h, cover.get(), &need_embed_fill, directory);
     cover_store.push_back(std::move(cover));
-    if (!directory && (need_embed_fill || st.shelf.back_root == BookUiState::NavRoot::kShelf)) {
-        EnqueueListCoverFill(info, CoverFrameInner(cell_w), CoverFrameInner(cover_h), host, cover_store.back().get());
+    if (!directory && model) {
+        EnqueueModelCoverFill(std::move(model), CoverFrameInner(cell_w), CoverFrameInner(cover_h), host,
+                              cover_store.back().get());
+    } else if (!directory && (need_embed_fill || st.shelf.back_root == BookUiState::NavRoot::kShelf)) {
+        EnqueueListCoverFill(info, CoverFrameInner(cell_w), CoverFrameInner(cover_h), host,
+                             cover_store.back().get());
     }
 
     const int pct_x10 =

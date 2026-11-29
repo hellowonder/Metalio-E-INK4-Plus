@@ -62,8 +62,13 @@ std::vector<reader::book_screen::ShelfEntry> MakeEntries(
         entry.book = std::move(book);
         entries.push_back(std::move(entry));
     }
-    std::stable_partition(entries.begin(), entries.end(), [](const auto& entry) {
-        return !entry.id.starts_with("MP_WXS_");
+    auto category = [](const auto& entry) {
+        if (entry.id.starts_with("MP_WXS_")) return 2;
+        const auto& metadata = entry.book->Metadata();
+        return metadata.file_size > 0 ? 0 : 1;
+    };
+    std::stable_sort(entries.begin(), entries.end(), [&](const auto& left, const auto& right) {
+        return category(left) < category(right);
     });
     return entries;
 }

@@ -660,6 +660,20 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(HOME_APP_WALLPAPER, "壁纸", "Walls")                                                                                                                                                 \
     X(HOME_APP_CLOUD, "传输", "Transfer")                                                                                                                                                  \
     X(HOME_APP_SETTINGS, "设置", "Settings")                                                                                                                                               \
+    X(HOME_APP_STOCKS, "股市", "Stock Market")                                                                                                                                              \
+    X(STOCKS_MARKET_A, "A股", "A-Shares")                                                                                                                                                   \
+    X(STOCKS_MARKET_HK, "港股", "HK")                                                                                                                                                       \
+    X(STOCKS_MARKET_US, "美股", "US")                                                                                                                                                       \
+    X(STOCKS_SORT_ORDER, "顺序", "Order")                                                                                                                                                   \
+    X(STOCKS_SORT_GAIN, "涨幅↓", "Gain ↓")                                                                                                                                                  \
+    X(STOCKS_SORT_LOSS, "跌幅↓", "Loss ↓")                                                                                                                                                  \
+    X(STOCKS_REFRESH, "刷新", "Refresh")                                                                                                                                                    \
+    X(STOCKS_REFRESHING, "正在获取行情…", "Loading quotes…")                                                                                                                                \
+    X(STOCKS_CONFIG_ERROR, "请在SD卡创建配置文件：\n/sdcard/metalio/e-ink/settings/stocks.txt\n每行格式：市场,代码,名称\n市场可填 A / HK / US。示例：\nA,sh000001,上证指数\nHK,HSI,恒生指数\nUS,AAPL,苹果\n空行和 # 注释行会忽略。", "Create this file on the SD card:\n/sdcard/metalio/e-ink/settings/stocks.txt\nOne entry per line: market,code,name\nMarket: A / HK / US. Examples:\nA,sh000001,Shanghai Composite\nHK,HSI,Hang Seng Index\nUS,AAPL,Apple\nBlank lines and # comments are ignored.") \
+    X(STOCKS_NO_QUOTE, "暂无行情", "No quote")                                                                                                                                              \
+    X(STOCKS_UPDATED, "行情已更新", "Quotes updated")                                                                                                                                      \
+    X(STOCKS_FETCHED_AT_FMT, "获取于 %s", "Fetched at %s")                                                                                                                                 \
+    X(STOCKS_CONFIG_WARNINGS_FMT, "配置修正 %u 行，跳过 %u 行", "Fixed %u config lines; skipped %u")                                                                                       \
     X(HOME_DATE_PLACEHOLDER, "--月--日", "--/--")                                                                                                                                          \
     X(HOME_DATE_FMT, "%02d月%02d日", "%02d/%02d")                                                                                                                                          \
     X(HOME_DATE_SLASH_PLACEHOLDER, "----.-.--", "----.-.--")                                                                                                                               \

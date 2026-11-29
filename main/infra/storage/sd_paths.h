@@ -87,6 +87,7 @@ static inline size_t SdUtf8PrefixLength(const char* text, size_t max_bytes) {
 #define SD_PATH_SETTINGS SD_APP_ROOT "/settings"                 // 用户配置
 #define SD_PATH_KEY_BINDINGS SD_PATH_SETTINGS "/key_bindings.json"  // 按键绑定配置
 #define SD_PATH_WIFI_CONFIG SD_PATH_SETTINGS "/wificonfig.json"  // 无线网络配置
+#define SD_PATH_STOCKS_CONFIG SD_PATH_SETTINGS "/stocks.txt"  // 股票行情自选列表
 
 #define SD_PATH_SYSTEM SD_PATH_SETTINGS "/system"  // 系统持久数据
 #define SD_PATH_LOGS SD_PATH_SYSTEM "/logs"

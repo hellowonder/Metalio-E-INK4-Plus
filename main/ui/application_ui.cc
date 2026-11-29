@@ -23,6 +23,7 @@
 #include "ui/apps/settings/network/network_screen.h"
 #include "ui/apps/standby/standby_screen.h"
 #include "ui/apps/checklist/checklist_screen.h"
+#include "ui/apps/stocks/stock_screen.h"
 #include "ui/apps/wallpaper/wallpaper_screen.h"
 #include "ui/home/home_screen.h"
 #include "ui/common/runtime/haptic_feedback.h"
@@ -44,6 +45,7 @@ static const char* kWorkBuddyName = "workbuddy";
 #endif
 static const UiApplicationEntry kApplications[] = {
     {UiAppId::Checklist, "A:ic_app_home_task.spng", &LangString_HOME_APP_TASK, ChecklistScreen::Create},
+    {UiAppId::Stocks, "A:ic_app_home_stocks.spng", &LangString_HOME_APP_STOCKS, StockScreen::Create},
     {UiAppId::Assistant, "A:ic_app_home_teacher.spng", nullptr, AssistantScreen::Create},
     {UiAppId::Book, "A:ic_app_home_book.spng", &LangString_HOME_APP_BOOK, BookScreen::Create},
     {UiAppId::Wallpaper, "A:ic_app_home_wallpaper.spng", &LangString_HOME_APP_WALLPAPER, WallpaperScreen::Create},

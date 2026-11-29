@@ -232,6 +232,9 @@ void BindingDispatch(BindingKey key, InputAction action) {
          (key == BindingKey::VolumeDown &&
           mask == BindingBit(long_press ? BindingAction::VolumeMin : BindingAction::VolumeDown)));
     if (reader_volume_key) {
+        if (VkKey_DispatchVolumeKey(key == BindingKey::VolumeUp, long_press)) {
+            return;
+        }
         mask = BindingBit(key == BindingKey::VolumeUp ? BindingAction::Previous : BindingAction::Next);
     }
     if (UiModal::HandleInput(Has(mask, BindingAction::Back) ? UiModalInput::Back : UiModalInput::Other)) {

@@ -58,6 +58,8 @@ struct VkKeyRegistryEntry {
     BootKeyAction on_boot_double_click = nullptr;
     bool (*volume_keys_turn_pages)() = nullptr;
     bool (*on_page_key)(const char*, bool) = nullptr;
+    bool (*on_volume_key)(bool, bool) = nullptr;
+    bool (*on_horizontal_swipe)(bool) = nullptr;
 };
 
 static VkKeyRegistryEntry s_registry[kMaxRegistry] = {};
@@ -123,6 +125,8 @@ static void UpsertRegistry(const char* name, const VkKeyScreenDesc& desc) {
         e->on_boot_double_click = desc.on_boot_double_click;
         e->volume_keys_turn_pages = desc.volume_keys_turn_pages;
         e->on_page_key = desc.on_page_key;
+        e->on_volume_key = desc.on_volume_key;
+        e->on_horizontal_swipe = desc.on_horizontal_swipe;
         return;
     }
     if (s_registry_count >= kMaxRegistry) {
@@ -140,7 +144,9 @@ static void UpsertRegistry(const char* name, const VkKeyScreenDesc& desc) {
                                                         desc.on_key_press_up,
                                                         desc.on_boot_double_click,
                                                         desc.volume_keys_turn_pages,
-                                                        desc.on_page_key};
+                                                        desc.on_page_key,
+                                                        desc.on_volume_key,
+                                                        desc.on_horizontal_swipe};
 }
 
 static void OnScreenLifecycleEvent(lv_event_t* e) {
@@ -205,6 +211,16 @@ const char* VkKey_ActiveScreen() {
 bool VkKey_VolumeKeysTurnPages() {
     const auto* entry = FindRegistry(StackTop());
     return entry && entry->volume_keys_turn_pages && entry->volume_keys_turn_pages();
+}
+
+bool VkKey_DispatchVolumeKey(bool volume_up, bool long_press) {
+    auto* entry = FindRegistry(StackTop());
+    return entry && entry->on_volume_key && entry->on_volume_key(volume_up, long_press);
+}
+
+bool VkKey_DispatchHorizontalSwipe(bool swipe_left) {
+    auto* entry = FindRegistry(StackTop());
+    return entry && entry->on_horizontal_swipe && entry->on_horizontal_swipe(swipe_left);
 }
 
 ScreenFactory VkKey_GetScreenFactory(const char* name) {

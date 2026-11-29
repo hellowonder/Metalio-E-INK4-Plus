@@ -81,6 +81,9 @@ static void DispatchHorizontalSwipe(void*) {
     s_pending_swipe = {};
     if (request.key && request.screen == lv_screen_active() && request.epoch == VkKey_InputEpoch() &&
         SwipeNavigationAllowed()) {
+        if (VkKey_DispatchHorizontalSwipe(strcmp(request.key, "vk_next") == 0)) {
+            return;
+        }
         VkKey_Dispatch(request.key);
     }
 }

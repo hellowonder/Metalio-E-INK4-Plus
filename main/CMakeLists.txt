@@ -351,6 +351,7 @@ file(GLOB FEATURE_SERVICE_SRCS ${APP_SOURCE_GLOB_FLAGS}
     "${CMAKE_CURRENT_SOURCE_DIR}/business/cloud/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/weather/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/checklist/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/business/stocks/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/haptics/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/network/*.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/business/transfer/*.cc"
@@ -454,6 +455,7 @@ idf_component_register(
         "business/conversation/vision/camera_vision.cc"
 
         "ui/apps/checklist/checklist_screen.cc"
+        "ui/apps/stocks/stock_screen.cc"
         "boards/common/audio/audio_codec.cc"
         "infra/audio/audio_service.cc"
         "infra/audio/audio_service_capture.cc"
@@ -518,6 +520,7 @@ idf_component_register(
         "ui/apps/standby"
         "ui/apps/update"
         "ui/apps/checklist"
+        "ui/apps/stocks"
         ${BOARD_INCLUDE_DIRS}
     REQUIRES
         lvgl esp_partition fatfs nvs_flash esp_mmap_assets esp_lvgl_adapter

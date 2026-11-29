@@ -24,6 +24,8 @@ struct VkKeyScreenDesc {
     BootKeyAction on_boot_double_click = nullptr;  // BOOT 双击
     bool (*volume_keys_turn_pages)() = nullptr; // 查询当前页面状态是否将默认音量键用于翻页
     bool (*on_page_key)(const char* key, bool long_press) = nullptr; // 纯翻页入口，边界仍返回已消费
+    bool (*on_volume_key)(bool volume_up, bool long_press) = nullptr; // 页面接管默认音量键
+    bool (*on_horizontal_swipe)(bool swipe_left) = nullptr; // 页面接管左右滑动
 };
 
 /**
@@ -38,6 +40,10 @@ const char* VkKey_ActiveScreen();
 
 /** @brief 查询当前页面是否将默认音量键用于翻页；须在 UI 任务调用 */
 bool VkKey_VolumeKeysTurnPages();
+/** @brief 分发页面自定义音量键；页面未接管时返回 false。 */
+bool VkKey_DispatchVolumeKey(bool volume_up, bool long_press);
+/** @brief 分发页面自定义左右滑动；页面未接管时返回 false。 */
+bool VkKey_DispatchHorizontalSwipe(bool swipe_left);
 
 /** @brief 查询页面工厂 */
 ScreenFactory VkKey_GetScreenFactory(const char* name);

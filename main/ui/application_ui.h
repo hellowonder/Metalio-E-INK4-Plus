@@ -11,6 +11,7 @@ enum class UiAppId : uint8_t {
     Settings, // 设置
     WorkBuddy, // WorkBuddy
     Store, // 应用商店
+    Stocks, // 股价
 };
 
 struct UiAppInfo {

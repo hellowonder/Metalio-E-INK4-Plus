@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -106,6 +107,37 @@ bool ReplaceTempFile(const std::string& temporary, const std::string& destinatio
         ESP_LOGW(TAG, "atomic replace succeeded but backup cleanup failed error=%d", errno);
     }
     return true;
+}
+
+bool RemoveTree(const std::string& path) {
+    struct stat info{};
+    if (stat(path.c_str(), &info) != 0) return errno == ENOENT;
+    if (!S_ISDIR(info.st_mode)) return unlink(path.c_str()) == 0 || errno == ENOENT;
+    DIR* directory = opendir(path.c_str());
+    if (!directory) return false;
+    bool ok = true;
+    while (auto* entry = readdir(directory)) {
+        const std::string name = entry->d_name;
+        if (name == "." || name == "..") continue;
+        if (!RemoveTree(path + "/" + name)) ok = false;
+    }
+    if (closedir(directory) != 0) ok = false;
+    return (rmdir(path.c_str()) == 0 || errno == ENOENT) && ok;
+}
+
+bool RemoveMatchingFiles(const std::string& directory_path, const std::string& prefix,
+                         const std::string& suffix) {
+    DIR* directory = opendir(directory_path.c_str());
+    if (!directory) return errno == ENOENT;
+    bool ok = true;
+    while (auto* entry = readdir(directory)) {
+        const std::string name = entry->d_name;
+        if (name.size() < prefix.size() + suffix.size() || name.compare(0, prefix.size(), prefix) != 0 ||
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+        if (unlink((directory_path + "/" + name).c_str()) != 0 && errno != ENOENT) ok = false;
+    }
+    if (closedir(directory) != 0) ok = false;
+    return ok;
 }
 
 bool WriteAtomically(const std::string& path, const void* data, size_t size) {
@@ -394,6 +426,24 @@ std::string WeReadStore::BookCacheDirectory(const std::string& book_id) const {
     }
     ESP_LOGI(TAG, "BookCacheDirectory resolved");
     return std::string(SD_PATH_WEREAD_STATE) + "/books/" + book_id;
+}
+
+bool WeReadStore::ClearBookCache(const RemoteBook& book) const {
+    if (!SafeBookId(book.book_id)) return false;
+    SdAccessTransaction transaction;
+    if (!transaction) {
+        ESP_LOGW(TAG, "ClearBookCache failed: SD transaction unavailable");
+        return false;
+    }
+    const std::string id_suffix = "-" + book.book_id + ".epub";
+    const bool epub_ok = RemoveMatchingFiles(SD_PATH_WEREAD_BOOKS, "", id_suffix);
+    const bool cover_ok = RemoveMatchingFiles(std::string(SD_PATH_WEREAD_STATE) + "/covers",
+                                               book.book_id + "-", ".img");
+    const bool directory_ok = RemoveTree(BookCacheDirectory(book.book_id));
+    const bool ok = epub_ok && cover_ok && directory_ok;
+    if (ok) ESP_LOGI(TAG, "ClearBookCache ok book=%s", book.book_id.c_str());
+    else ESP_LOGW(TAG, "ClearBookCache incomplete book=%s", book.book_id.c_str());
+    return ok;
 }
 
 /**

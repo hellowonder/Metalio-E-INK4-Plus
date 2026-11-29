@@ -62,6 +62,9 @@ public:
     /** @brief 返回指定书籍的缓存目录；书籍 ID 不安全时返回空字符串。 */
     std::string BookCacheDirectory(const std::string& book_id) const;
 
+    /** @brief 删除指定书籍的离线 EPUB、封面缓存及独立缓存目录。 */
+    bool ClearBookCache(const RemoteBook& book) const;
+
     /**
      * @brief 根据书名和 ID 生成 EPUB 目标路径；本方法不下载或写入文件。
      * @note 调用者负责下载 EPUB 内容并写入临时文件。

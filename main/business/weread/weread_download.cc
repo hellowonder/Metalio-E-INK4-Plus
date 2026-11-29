@@ -976,12 +976,19 @@ bool WeReadService::LoadProgressContext(const std::string& book_id, ProgressCont
     int status = 0;
     if (!Request("POST", "/web/book/chapterInfos", "{\"bookIds\":[\"" + book_id + "\"]}",
                  response, status) || status != 200) {
+        if (status == 401) ClearSession();
         error = last_error_ == Error::kNone ? Error::kNetwork : last_error_;
         ESP_LOGW("WeRead", "progress context TOC request failed book=%s status=%d error=%d",
                  book_id.c_str(), status, static_cast<int>(error));
         return false;
     }
     Json toc(cJSON_ParseWithLength(response.c_str(), response.size()), cJSON_Delete);
+    if (ApiErrorCode(toc.get()) == -2012) {
+        ClearSession();
+        error = last_error_ = Error::kSessionExpired;
+        out = {};
+        return false;
+    }
     std::vector<Chapter> chapters;
     if (!toc || !ReadToc(toc.get(), chapters) || chapters.empty()) {
         error = last_error_ = Error::kProtocol;
@@ -999,6 +1006,7 @@ bool WeReadService::LoadProgressContext(const std::string& book_id, ProgressCont
     const auto path = "/web/reader/" + ReaderId(book_id) + "k" + ReaderId(chapters.front().uid);
     const auto referer = "https://weread.qq.com" + path;
     if (!Request("GET", path, {}, response, status, false, referer.c_str()) || status != 200) {
+        if (status == 401) ClearSession();
         error = last_error_ == Error::kNone ? Error::kNetwork : last_error_;
         ESP_LOGW("WeRead", "progress context reader request failed book=%s status=%d error=%d",
                  book_id.c_str(), status, static_cast<int>(error));
@@ -1126,6 +1134,7 @@ bool WeReadService::ReportProgress(const std::string& book_id, const ProgressCon
         ESP_LOGW("WeRead", "read report session expired; attempting renewal book=%s", book_id.c_str());
         root.reset();
         if (!RenewSession()) {
+            ClearSession();
             error = last_error_ = Error::kSessionExpired;
             ESP_LOGW("WeRead", "read report renewal failed book=%s", book_id.c_str());
             return false;
@@ -1142,7 +1151,9 @@ bool WeReadService::ReportProgress(const std::string& book_id, const ProgressCon
     }
     if (status != 200 || !root || !cJSON_IsObject(root.get()) || ApiErrorCode(root.get()) != 0) {
         const int api_error = root ? ApiErrorCode(root.get()) : 0;
-        error = last_error_ = (status == 401 || api_error == -2012)
+        const bool expired = status == 401 || api_error == -2012;
+        if (expired) ClearSession();
+        error = last_error_ = expired
                                  ? Error::kSessionExpired : Error::kProtocol;
         ESP_LOGW("WeRead", "read report rejected: unexpected response book=%s bytes=%u api_error=%d",
                  book_id.c_str(), static_cast<unsigned>(response.size()), api_error);
@@ -1208,6 +1219,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             if (request_error == Error::kSessionExpired || status == 401) {
                 ESP_LOGW("WeRead", "download session expired path=%s attempt=%d; renewing", path.c_str(), attempt);
                 if (attempt < 3 && RenewSession()) continue;
+                ClearSession();
                 return Error::kSessionExpired;
             }
             if (request_error == Error::kNetwork && attempt < 3) {
@@ -1232,6 +1244,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             const int api_error = ApiErrorCode(json.get());
             if (api_error) {
                 ESP_LOGW("WeRead", "download API error path=%s code=%d", path.c_str(), api_error);
+                if (api_error == -2012) ClearSession();
                 return api_error == -2012 ? Error::kSessionExpired : Error::kUnavailable;
             }
         }
@@ -1445,6 +1458,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                 }
                 if (!image_ok) {
                     image_error = last_error_;
+                    if (last_error_ == Error::kSessionExpired) ClearSession();
                     ESP_LOGW("WeRead", "chapter image omitted chapter=%u image=%u error=%d",
                              static_cast<unsigned>(i + 1), image_index, static_cast<int>(last_error_));
                     return false;

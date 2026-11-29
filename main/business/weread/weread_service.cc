@@ -707,6 +707,13 @@ bool WeReadService::RenewSession() {
     return saved;
 }
 
+void WeReadService::ClearSession() {
+    session_.Clear();
+    if (!store_.ClearSession()) {
+        ESP_LOGW(TAG, "failed to remove expired local session");
+    }
+}
+
 /**
  * @brief 从微信读书同步书架并刷新本地书架缓存。
  * @param out 输出书籍列表；失败时清空。
@@ -735,12 +742,14 @@ bool WeReadService::SyncShelf(std::vector<RemoteBook>& out, Error& error) {
         ESP_LOGW(TAG, "shelf sync failed: invalid JSON response");
         return false;
     }
-    if (IsLoginExpired(root, status)) {
+    bool login_expired = IsLoginExpired(root, status);
+    if (login_expired) {
         cJSON_Delete(root);
         if (RenewSession() && Request("GET", "/web/shelf/sync", {}, response, status)) root = cJSON_ParseWithLength(response.c_str(), response.size());
         else root = nullptr;
     }
     if (!root) {
+        if (login_expired) ClearSession();
         error = last_error_ = last_error_ == Error::kNone ? Error::kSessionExpired : last_error_;
         ESP_LOGW(TAG, "shelf sync failed after session renewal error=%d", static_cast<int>(error));
         return false;
@@ -749,6 +758,7 @@ bool WeReadService::SyncShelf(std::vector<RemoteBook>& out, Error& error) {
         const int api_error = JsonErrorCode(root);
         const bool expired = IsLoginExpired(root, status);
         cJSON_Delete(root);
+        if (expired) ClearSession();
         error = last_error_ = expired ? Error::kSessionExpired : Error::kProtocol;
         ESP_LOGW(TAG, "shelf sync failed: status=%d api_error=%d", status, api_error);
         return false;
@@ -773,6 +783,20 @@ bool WeReadService::SyncShelf(std::vector<RemoteBook>& out, Error& error) {
         if (out.size() >= 4096) break;
     }
     cJSON_Delete(root);
+    std::vector<RemoteBook> cached_books;
+    if (store_.LoadShelf(cached_books)) {
+        for (const auto& cached : cached_books) {
+            const bool still_remote = std::any_of(out.begin(), out.end(), [&](const RemoteBook& remote) {
+                return remote.book_id == cached.book_id;
+            });
+            if (!still_remote && !store_.ClearBookCache(cached)) {
+                out.clear();
+                error = last_error_ = Error::kStorage;
+                ESP_LOGW(TAG, "shelf sync failed: could not clear removed book cache");
+                return false;
+            }
+        }
+    }
     if (!store_.SaveShelf(out)) {
         out.clear();
         error = last_error_ = Error::kStorage;
@@ -820,14 +844,18 @@ bool WeReadService::GetProgress(const std::string& book_id, RemoteProgress& out,
         ESP_LOGW(TAG, "GetProgress failed: invalid JSON response");
         return false;
     }
-    if (IsLoginExpired(root, status)) {
+    bool login_expired = IsLoginExpired(root, status);
+    if (login_expired) {
         cJSON_Delete(root);
         if (RenewSession() && Request("GET", path, {}, response, status)) root = cJSON_ParseWithLength(response.c_str(), response.size());
         else root = nullptr;
     }
     if (!root || status != 200 || JsonErrorCode(root) != 0) {
+        const bool expired = root && IsLoginExpired(root, status);
         if (root) cJSON_Delete(root);
-        error = last_error_ = last_error_ == Error::kNone ? Error::kProtocol : last_error_;
+        if (login_expired || expired) ClearSession();
+        error = last_error_ = (login_expired || expired) ? Error::kSessionExpired
+                                    : last_error_ == Error::kNone ? Error::kProtocol : last_error_;
         ESP_LOGW(TAG, "GetProgress failed after response/renewal error=%d", static_cast<int>(error));
         return false;
     }

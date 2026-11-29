@@ -118,6 +118,9 @@ private:
     /** 使用刷新接口续期当前会话。 */
     bool RenewSession();
 
+    /** 清除内存与持久化的失效会话。 */
+    void ClearSession();
+
     /** 从响应 Set-Cookie 中更新本地会话字段，不输出凭据。 */
     bool UpdateCookies(const std::string& set_cookie);
 

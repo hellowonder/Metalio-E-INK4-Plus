@@ -22,6 +22,8 @@ extern "C" void app_main(void) {
     // Default to warnings globally; keep WeRead diagnostics at info level.
     esp_log_level_set("*", ESP_LOG_WARN);
     esp_log_level_set("WeRead", ESP_LOG_INFO);
+    esp_log_level_set("UsbMtp", ESP_LOG_INFO);
+    esp_log_level_set("tinyusb_mtp", ESP_LOG_INFO);
     esp_log_level_set("pm", ESP_LOG_WARN);
     SdAccessConfigureCacheRelease(ClearListThumbnailCache);
     PowerLifecycleInit();

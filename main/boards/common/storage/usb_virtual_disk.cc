@@ -107,6 +107,7 @@ static std::atomic<bool> s_usb_switching{false};
 static std::atomic<bool> s_inited{false};
 static std::atomic<bool> s_want_active{false};        // 期望启用态；Toggle 改它，worker 结束后再对齐
 static std::atomic<bool> s_reconcile_pending{false};  // 仅忙时改期望后置位，避免 DisableFailed 死循环重试
+static std::atomic<int> s_last_error{0};
 static std::atomic<int> s_ui_hint{static_cast<int>(UsbVirtualDisk::UiHint::Idle)};
 
 enum class UsbVirtualDiskUsbStopState { Running, Requested, Parked };
@@ -197,6 +198,7 @@ static bool StartUsbWorkerLocked() {
         return true;
     }
     if (FirmwareCreateTask(UsbWorkerTask, "usb_vd_worker", 12288, nullptr, 6, &s_usb_worker, tskNO_AFFINITY, 0) != pdPASS) {
+        s_last_error.store(ESP_ERR_NO_MEM);
         s_usb_worker = nullptr;
         xQueueReset(s_usb_req_queue);
         ESP_LOGE(TAG, "create usb worker failed");
@@ -550,9 +552,7 @@ static esp_err_t UsbGadgetTeardownUnlocked() {
     vTaskDelay(pdMS_TO_TICKS(100));
     s_gadget_active.store(false, std::memory_order_relaxed);
     s_sd_to_usb.store(false, std::memory_order_relaxed);
-    #if CONFIG_IDF_TARGET_ESP32S3
     UsbRoleRelease(UsbRole::DiskDevice);
-    #endif
     return ESP_OK;
 }
 
@@ -602,12 +602,16 @@ static esp_err_t ReclaimSdAfterUsbDown() {
 }
 
 static esp_err_t UsbGadgetStart() {
-    #if CONFIG_IDF_TARGET_ESP32S3
+    #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
     struct RoleGuard {
         bool acquired = false;  // 本次申请了Device角色
 
         ~RoleGuard() {
-            if (acquired && !s_gadget_active.load(std::memory_order_relaxed) && !s_phy_hdl) {
+            if (acquired && !s_gadget_active.load(std::memory_order_relaxed)
+                #if !CONFIG_IDF_TARGET_ESP32S31
+                && !s_phy_hdl
+                #endif
+            ) {
                 UsbRoleRelease(UsbRole::DiskDevice);
             }
         }
@@ -620,6 +624,8 @@ static esp_err_t UsbGadgetStart() {
         }
     }
     #endif
+    SetHint(UsbVirtualDisk::UiHint::PrepareCard);
+    NotifyUi();
     esp_err_t err = EnsureMscStorage();
     if (err != ESP_OK) {
         return err;
@@ -632,6 +638,8 @@ static esp_err_t UsbGadgetStart() {
     }
 
     s_usb_switching.store(true, std::memory_order_relaxed);
+    SetHint(UsbVirtualDisk::UiHint::StartController);
+    NotifyUi();
     RoutePhyToOtg();
 
     #if CONFIG_IDF_TARGET_ESP32S31
@@ -708,6 +716,8 @@ static esp_err_t UsbGadgetStart() {
     vTaskDelay(pdMS_TO_TICKS(kUsbRouteSettleMs));
 
     s_gadget_active.store(true, std::memory_order_relaxed);
+    SetHint(UsbVirtualDisk::UiHint::GiveCard);
+    NotifyUi();
     err = MountToUsb();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mount USB after start failed, rollback");
@@ -753,6 +763,8 @@ static esp_err_t UsbGadgetStop(bool /*force*/) {
         s_usb_switching.store(false, std::memory_order_relaxed);
         return err;
     }
+    SetHint(UsbVirtualDisk::UiHint::RestoreCard);
+    NotifyUi();
     const esp_err_t reclaim_err = ReclaimSdAfterUsbDown();
     #if CONFIG_IDF_TARGET_ESP32S31
     // SD 重新初始化完成后再恢复 USJ，与待机退出保持相同顺序。
@@ -823,6 +835,7 @@ static void UsbWorkerTask(void* /*arg*/) {
                 SetHint(UsbVirtualDisk::UiHint::Enabling);
                 NotifyUi();
                 if (const auto result = UsbGadgetStart(); result != ESP_OK) {
+                    s_last_error.store(result);
                     s_want_active.store(false, std::memory_order_relaxed);
                     SetHint(result == ESP_ERR_INVALID_STATE && UsbRoleOwner().load() == UsbRole::CameraHost
                                 ? UsbVirtualDisk::UiHint::CameraHostBusy
@@ -837,7 +850,8 @@ static void UsbWorkerTask(void* /*arg*/) {
                 }
                 SetHint(UsbVirtualDisk::UiHint::Disabling);
                 NotifyUi();
-                if (UsbGadgetStop(false) != ESP_OK) {
+                if (const auto err = UsbGadgetStop(false); err != ESP_OK) {
+                    s_last_error.store(err);
                     SetHint(UsbVirtualDisk::UiHint::DisableFailed);
                     NotifyUi();
                 }
@@ -849,7 +863,8 @@ static void UsbWorkerTask(void* /*arg*/) {
                 }
                 SetHint(UsbVirtualDisk::UiHint::Disabling);
                 NotifyUi();
-                if (UsbGadgetStop(true) != ESP_OK) {
+                if (const auto err = UsbGadgetStop(true); err != ESP_OK) {
+                    s_last_error.store(err);
                     SetHint(UsbVirtualDisk::UiHint::DisableFailed);
                     NotifyUi();
                 }
@@ -923,6 +938,7 @@ UsbVirtualDisk::UiHint UsbVirtualDisk::GetUiHint() const {
 
 void UsbVirtualDisk::Toggle() {
     Init();
+    s_last_error.store(0);
     std::unique_lock<std::mutex> lock(s_usb_work_mu);
     if (s_usb_req_queue == nullptr) {
         SetHint(UiHint::EnableFailed);
@@ -988,6 +1004,10 @@ void UsbVirtualDisk::SetUiNotify(UiNotifyFn fn) {
 
 const char* UsbVirtualDisk::HintText(UiHint hint) {
     switch (hint) {
+        case UiHint::PrepareCard: return LangString_SETTINGS_STORAGE_USB_PREPARECARD;
+        case UiHint::StartController: return LangString_SETTINGS_STORAGE_USB_STARTCONTROLLER;
+        case UiHint::GiveCard: return LangString_SETTINGS_STORAGE_USB_GIVECARD;
+        case UiHint::RestoreCard: return LangString_SETTINGS_STORAGE_USB_RESTORECARD;
         case UiHint::Switching:
             return LangString_SETTINGS_STORAGE_USB_HINT_SWITCHING;
         case UiHint::Enabling:
@@ -1017,7 +1037,11 @@ const char* UsbVirtualDisk::HintText(UiHint hint) {
     }
 }
 
+int UsbVirtualDisk::LastError() const { return s_last_error.load(); }
+
 #else  // !S3/P4 or MSC disabled
+
+int UsbVirtualDisk::LastError() const { return 0; }
 
 UsbVirtualDisk& UsbVirtualDisk::GetInstance() {
     static UsbVirtualDisk instance;

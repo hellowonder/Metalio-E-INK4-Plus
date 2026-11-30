@@ -9,6 +9,10 @@ class UsbVirtualDisk {
 public:
     enum class UiHint {
         Idle,
+        PrepareCard,
+        StartController,
+        GiveCard,
+        RestoreCard,
         Switching,
         Enabling,
         Disabling,
@@ -47,6 +51,7 @@ public:
     bool IsSdExportedToHost() const;
 
     /** @brief 获取最近一次切换操作的界面状态快照 */
+    int LastError() const;
     UiHint GetUiHint() const;
 
     /** @brief 异步切换启用状态，忙碌时更新目标状态供当前操作结束后处理 */

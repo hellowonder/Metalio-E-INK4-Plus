@@ -46,6 +46,9 @@
         "boards/common/storage/usb_virtual_disk.cc": [
           "sysmgmt/power/policy/power_policy.h"
         ],
+        "boards/common/storage/usb_mtp.cc": [
+          "sysmgmt/power/policy/power_policy.h"
+        ],
         "boards/metalio-e-ink-4/metalio_e_ink_4_board.cc": [
           "sysmgmt/power/policy/power_policy.h",
           "ui/common/drawing/adapter/lv_adapter_display.h",

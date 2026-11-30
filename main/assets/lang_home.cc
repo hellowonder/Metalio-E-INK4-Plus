@@ -880,6 +880,10 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(SETTINGS_STORAGE_USB_HINT_IDLE, "启用后电脑可以将本机识别为U盘",                                                                                                                     \
       "After enabling, a PC can see this device as a USB drive")                                                                                                                           \
     X(SETTINGS_STORAGE_USB_HINT_SWITCHING, "正在切换，请稍候…", "Switching, please wait…")                                                                                                 \
+    X(SETTINGS_STORAGE_USB_PREPARECARD, "正在准备 SD 卡作为模拟 U 盘", "Preparing the SD card for USB disk mode") \
+    X(SETTINGS_STORAGE_USB_STARTCONTROLLER, "正在启动模拟 U 盘的 USB 接口", "Starting the USB disk interface") \
+    X(SETTINGS_STORAGE_USB_GIVECARD, "正在将 SD 卡交给电脑", "Giving the computer access to the SD card") \
+    X(SETTINGS_STORAGE_USB_RESTORECARD, "正在恢复设备对 SD 卡的访问", "Restoring local SD card access") \
     X(SETTINGS_STORAGE_USB_HINT_ENABLING, "正在启用模拟 U 盘…", "Enabling USB disk…")                                                                                                      \
     X(SETTINGS_STORAGE_USB_HINT_DISABLING, "正在停用模拟 U 盘…", "Disabling USB disk…")                                                                                                    \
     X(SETTINGS_STORAGE_USB_HINT_HOST, "已启用，请在电脑访问，\n停用前请先弹出",                                                                                                            \
@@ -1420,7 +1424,40 @@ static bool s_language_writer = false;            // 同时只运行一个语言
     X(CLOUD_AP_FAIL_HTTP, "网页服务启动失败", "Web page failed to start")                                                                                                                  \
     X(CLOUD_WIFI_FAIL, "WiFi连接失败", "Wi-Fi connection failed")                                                                                                                          \
     X(CLOUD_CELLULAR_NEED_WIFI, "当前为4G联网，请切换到Wi-Fi后重试", "Using 4G. Switch to Wi-Fi and try again.")                                                                           \
-    X(CLOUD_USB_WAY, "方式一", "Method")                                                                                                                                                   \
+    X(CLOUD_USB_WAY, "方式一：模拟 U 盘", "Method 1: USB disk")                                                                                                                           \
+    X(SETTINGS_STORAGE_MTP_PROGRESS_PREPARE, "正在等待 SD 卡读写结束", "Waiting for SD card access to finish") \
+    X(SETTINGS_STORAGE_MTP_PROGRESS_REGISTER, "正在将 SD 卡注册为 MTP 存储", "Registering the SD card for MTP") \
+    X(SETTINGS_STORAGE_MTP_PROGRESS_STARTUSB, "正在启动 USB 接口", "Starting the USB interface") \
+    X(SETTINGS_STORAGE_MTP_PROGRESS_RECONNECT, "正在重新连接电脑", "Reconnecting USB") \
+    X(SETTINGS_STORAGE_MTP_PROGRESS_STOPUSB, "正在断开电脑并关闭 USB 接口", "Disconnecting and stopping USB") \
+    X(SETTINGS_STORAGE_MTP_PROGRESS_STOPCLASS, "正在关闭 MTP 服务并释放存储", "Stopping MTP and releasing storage") \
+    X(SETTINGS_STORAGE_MTP_PROGRESS_RESTORE, "正在恢复设备对 SD 卡的访问", "Restoring local SD card access") \
+    X(SETTINGS_STORAGE_MTP_WAY, "方式二：MTP 文件传输", "Method 2: MTP transfer")                                                                                                                \
+    X(SETTINGS_STORAGE_MTP_ON, "启用 MTP", "Enable MTP")                                                                                                                                         \
+    X(SETTINGS_STORAGE_MTP_OFF, "停用 MTP", "Disable MTP")                                                                                                                                       \
+    X(SETTINGS_STORAGE_MTP_DISABLED, "当前固件未启用 MTP", "MTP is not enabled in this firmware")                                                                                               \
+    X(SETTINGS_STORAGE_MTP_IDLE, "启用后可通过 MTP 管理 SD 卡文件", "Enable to manage SD card files over MTP")                                                                                  \
+    X(SETTINGS_STORAGE_MTP_ENABLING, "正在启用 MTP…", "Enabling MTP…")                                                                                                                           \
+    X(SETTINGS_STORAGE_MTP_DISABLING, "正在停用 MTP…", "Disabling MTP…")                                                                                                                         \
+    X(SETTINGS_STORAGE_MTP_ENABLED, "已启用，请在电脑上访问 SD 卡", "Enabled. Access the SD card from your computer")                                                                            \
+    X(SETTINGS_STORAGE_MTP_FAIL, "MTP 操作失败，请重试", "MTP operation failed. Please retry")                                                                                                   \
+    X(SETTINGS_STORAGE_MTP_MODE_BUSY, "请先停用模拟 U 盘，再启用 MTP", "Disable USB disk mode before enabling MTP")                                                                             \
+    X(SETTINGS_STORAGE_MTP_SD_BUSY, "SD 卡正在使用，请稍后重试", "SD card is busy. Please retry")                                                                                                 \
+    X(SETTINGS_STORAGE_MTP_ERR_ROLE, "USB 正被其他功能占用，请先退出 USB 磁盘或相机模式", "USB is in use. Exit USB disk or camera mode first.")                                             \
+    X(SETTINGS_STORAGE_MTP_ERR_SD_MISSING, "未检测到已挂载的 SD 卡，请检查 SD 卡后重试", "No mounted SD card. Check the card and retry.")                                                  \
+    X(SETTINGS_STORAGE_MTP_ERR_SD_BUSY, "SD 卡仍有读写任务，请稍后重试", "The SD card is still busy. Please retry shortly.")                                                               \
+    X(SETTINGS_STORAGE_MTP_ERR_DRIVER_INIT, "MTP 服务初始化失败，请重启设备后重试", "MTP service initialization failed. Restart and retry.")                                                \
+    X(SETTINGS_STORAGE_MTP_ERR_STORAGE, "SD 卡无法注册为 MTP 存储，请检查卡状态和文件系统", "Could not register SD storage. Check the card and filesystem.")                          \
+    X(SETTINGS_STORAGE_MTP_ERR_USB_START, "USB 设备启动失败，请重新插拔数据线后重试", "USB device start failed. Reconnect the data cable and retry.")                                 \
+    X(SETTINGS_STORAGE_MTP_ERR_USB_STOP, "USB 驱动未能完整关闭，请重启设备以恢复 SD 卡和 USB 接口", "USB shutdown was incomplete. Restart to restore USB and SD access.")                              \
+    X(SETTINGS_STORAGE_MTP_ERR_MTP_STOP, "MTP 服务未能完全关闭，请拔掉数据线后再点停用", "Could not fully stop MTP. Unplug the cable, then tap Disable again.")                     \
+    X(SETTINGS_STORAGE_MTP_ERR_WORKER, "无法创建 MTP 启动任务，请稍后重试", "Could not start the MTP task. Try again.")                                            \
+    X(SETTINGS_STORAGE_MTP_ERR_TRANSITION, "SD 卡切换状态失败，请稍后重试", "Could not prepare the SD card. Please retry.")                                                               \
+    X(SETTINGS_STORAGE_MTP_PARTIAL, "部分资源仍被占用。请再次点停用；若仍失败，请重启设备。", "Some resources are still held. Tap Disable again; restart if it still fails.")   \
+    X(SETTINGS_STORAGE_MTP_ENABLED_DETAIL, "已启动。电脑通常会在“此电脑”显示为便携设备；若未出现，请重新插拔数据线并检查设备管理器。", "Started. The computer should show a portable device. If not, reconnect the cable and check Device Manager.") \
+    X(SETTINGS_STORAGE_MTP_WAIT_HOST, "MTP 已启动，正在等待电脑连接。请使用支持数据传输的 USB 线；电脑应在“此电脑”显示便携设备。", "MTP is running and waiting for a computer. Use a data-capable USB cable; a portable device should appear on the PC.") \
+    X(SETTINGS_STORAGE_MTP_HOST_ENUMERATED, "电脑已识别 USB 设备。", "Computer recognized the USB device.") \
+    X(SETTINGS_STORAGE_MTP_ERROR_CODE_FMT, "错误码：0x%08X", "Error code: 0x%08X")                                                                                                       \
     X(CLOUD_TAB_BOOK, "书籍", "Books")                                                                                                                                                     \
     X(CLOUD_TAB_FONT, "字体", "Fonts")                                                                                                                                                     \
     X(CLOUD_TAB_WALLPAPER, "壁纸", "Walls")                                                                                                                                                \

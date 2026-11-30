@@ -12,6 +12,10 @@ void SdAccessQuiesce();
 /** @brief 解除待机访问限制，不改变挂载或介质切换状态 */
 void SdAccessResume();
 
+// On USB configuration, authorize the calling TinyUSB task for MTP file I/O.
+// Passing false revokes access from any task, including during teardown.
+void SdAccessSetMtpTask(bool connected);
+
 /** @brief 查询待机访问限制 */
 bool SdAccessIsQuiescing();
 

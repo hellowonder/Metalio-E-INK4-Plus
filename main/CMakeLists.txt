@@ -48,6 +48,7 @@ set(BOARD_COMMON_SRCS
     "boards/common/storage/sd_directory_page.cc"
     "boards/common/storage/sd_log_writer.cc"
     "boards/common/storage/usb_virtual_disk.cc"
+    "boards/common/storage/usb_mtp.cc"
     "boards/common/storage/wifi_config_storage.cc"
 )
 
@@ -549,6 +550,11 @@ endif()
 # 设置页模拟 U 盘（TinyUSB MSC）；IDF 6.1/S31 无独立 idf::usb，依赖由 esp_tinyusb 带入
 if(TARGET idf::espressif__esp_tinyusb)
     target_link_libraries(${COMPONENT_LIB} PRIVATE idf::espressif__esp_tinyusb)
+    if(CONFIG_IDF_TARGET_ESP32S31 AND CONFIG_TINYUSB_MTP_ENABLED)
+        # Pull in the transport object even when TinyUSB already supplies weak callbacks.
+        target_link_options(${COMPONENT_LIB} INTERFACE "LINKER:--require-defined=mtp_dispatch"
+            "LINKER:--wrap=mtp_op_get_object_handles" "LINKER:--wrap=mtp_op_get_num_objects")
+    endif()
 endif()
 
 if(NOT CONFIG_LV_USE_FONT_COMPRESSED)

@@ -23,6 +23,13 @@ static bool s_mounted = false;
 static StorageError s_unavailable{StorageErrorCode::NotReady, StorageStage::Access, ENODEV};
 static unsigned s_mount_generation = 0;  // 每次更新挂载状态时作废旧介质缓存
 static TaskHandle_t s_transition_owner = nullptr;
+static TaskHandle_t s_mtp_task = nullptr;
+
+void SdAccessSetMtpTask(bool connected) {
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_mtp_task = connected ? xTaskGetCurrentTaskHandle() : nullptr;
+}
+
 static unsigned s_transition_depth = 0;
 
 struct SdAccessPermitSlot {
@@ -49,7 +56,7 @@ static bool Admit(StorageError* error = nullptr) {
     std::lock_guard<std::mutex> lock(s_mu);
     const auto task = xTaskGetCurrentTaskHandle();
     bool permitted = s_transition_owner == task;
-    if (!s_transition_owner && s_mounted && !s_quiescing) {
+    if (!s_transition_owner && s_mounted && (!s_quiescing || task == s_mtp_task)) {
         permitted = true;
     }
     for (const auto& slot : s_permits) {

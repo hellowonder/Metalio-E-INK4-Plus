@@ -45,6 +45,7 @@
 #define AS_EVENT_OPUS_EXITED (1 << 6)
 
 struct AudioServiceCallbacks {
+    std::function<void(void)> on_voice_capture_ready;  // 本轮语音采集首次成功读取麦克风
     std::function<void(void)> on_send_queue_available;  // 编码包可从发送队列取出时通知
 };
 

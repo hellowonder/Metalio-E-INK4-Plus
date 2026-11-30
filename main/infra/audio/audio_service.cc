@@ -373,6 +373,7 @@ void AudioService::ParkStoppedTask(EventBits_t bit) {
 }
 
 void AudioService::AudioInputTask() {
+    bool notify_voice_ready = false;
     uint32_t failures = 0;
     while (true) {
         uint32_t generation = 0;
@@ -387,6 +388,7 @@ void AudioService::AudioInputTask() {
                 break;
             }
             if (audio_input_need_warmup_.exchange(false)) {
+                notify_voice_ready = true;
                 vTaskDelay(pdMS_TO_TICKS(120));
                 continue;
             }
@@ -454,6 +456,13 @@ void AudioService::AudioInputTask() {
                 int samples = audio_processor_->GetFeedSize();
                 if (samples > 0 && ReadAudioData(data, 16000, samples)) {
                     audio_processor_->Feed(std::move(data));
+                    if (notify_voice_ready) {
+                        notify_voice_ready = false;
+                        if ((xEventGroupGetBits(event_group_) & AS_EVENT_VOICE_CAPTURE_RUNNING) &&
+                            callbacks_.on_voice_capture_ready) {
+                            callbacks_.on_voice_capture_ready();
+                        }
+                    }
                     continue;
                 }
                 RecordAudioWorkerFailure("input", "read_failed", failures);

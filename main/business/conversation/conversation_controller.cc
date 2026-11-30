@@ -19,6 +19,7 @@
 #include "boards/common/audio/bluetooth/bluetooth_audio.h"
 #include "boards/common/board/board.h"
 #include "business/conversation/chat_cloud.h"
+#include "boards/common/haptics/vibration.h"
 #include "business/conversation/activation_polling.h"
 #include "business/yunxin_binding/yunxin_binding.h"
 #include "sysmgmt/audio/audio_runtime.h"
@@ -85,6 +86,7 @@ bool ConversationController::Initialize(void (*wake)()) {
     }
     wake_ = wake;
     AudioServiceCallbacks callbacks;
+    callbacks.on_voice_capture_ready = [] { Vibration_PulseFeedback(1); };
     callbacks.on_send_queue_available = [this] { PostEvents(MAIN_EVENT_SEND_AUDIO); };
     AudioRuntime::GetInstance().Configure(std::move(callbacks));
     return true;

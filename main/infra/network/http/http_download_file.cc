@@ -127,7 +127,8 @@ HttpTempFile::~HttpTempFile() {
 }
 
 std::shared_ptr<HttpTempFile> DownloadHttpToCache(const char* url, std::string& err_out, DownloadGate* gate,
-                                                  HttpDownloadCancelledFn cancelled, void* context, HttpCacheApp app) {
+                                                  HttpDownloadCancelledFn cancelled, void* context, HttpCacheApp app, int* http_status) {
+    if (http_status) *http_status = 0;
     SdAccessTransaction transaction;
     if (!transaction) {
         LogStorageError("HttpDisk", transaction.Error());
@@ -136,7 +137,7 @@ std::shared_ptr<HttpTempFile> DownloadHttpToCache(const char* url, std::string& 
     }
     auto cache = HttpDownloadCreateHttpTempFile(err_out, app);
     if (!cache || !DownloadHttpToFile(url, cache->path.c_str(), nullptr, 0, nullptr, nullptr, err_out, gate, cancelled,
-                                      context)) {
+                                      context, nullptr, http_status)) {
         return {};
     }
     return cache;
@@ -144,7 +145,8 @@ std::shared_ptr<HttpTempFile> DownloadHttpToCache(const char* url, std::string& 
 
 bool DownloadHttpToFile(const char* url, const char* tmp_path, const char* expected_sha256, uint64_t expected_total,
                         HttpDownloadProgressFn on_progress, void* progress_user, std::string& err_out,
-                        DownloadGate* gate, HttpDownloadCancelledFn cancelled, void* context, StorageError* storage_error) {
+                        DownloadGate* gate, HttpDownloadCancelledFn cancelled, void* context, StorageError* storage_error, int* http_status) {
+    if (http_status) *http_status = 0;
     StorageError local_error;
     if (!storage_error) {
         storage_error = &local_error;
@@ -207,6 +209,7 @@ bool DownloadHttpToFile(const char* url, const char* tmp_path, const char* expec
     }
 
     const int status = http_raw->GetStatusCode();
+    if (http_status) *http_status = status;
 
     if (status < 200 || status >= 300) {
         if (gate != nullptr) {

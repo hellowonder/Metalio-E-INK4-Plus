@@ -11,6 +11,7 @@
 #include "ui/apps/book/reader/book_open_worker.h"
 #include "ui/apps/book/shelf/book_detail.h"
 #include "ui/apps/book/weread/weread_shelf_screen.h"
+#include "ui/apps/book/weread/weread_login_screen.h"
 #include "ui/common/drawing/font/fontpack_lvgl.h"
 #include "ui/common/drawing/ui_scale.h"
 #include "ui/common/runtime/haptic_feedback.h"
@@ -53,6 +54,7 @@ struct UiMessage {
     uint32_t next_offset = 0;
     bool can_load_more = false;
     bool append = false;
+    bool authentication_required = false;
     std::string status;
 };
 
@@ -83,6 +85,12 @@ std::string s_error;
 bool s_loading = false;
 void RenderPage();
 lv_obj_t* s_refresh_button = nullptr;
+bool s_has_local_session = false;
+
+lv_obj_t* CreateArticleLoginScreen() {
+    return CreateWeReadLoginScreen(CreateWeReadArticlesScreenAfterLogin,
+                                   CreateWeReadArticlesScreenFromState);
+}
 lv_obj_t* s_more_button = nullptr;
 
 void FinishWorker(uint32_t generation) {
@@ -134,6 +142,10 @@ void SetListError(const std::string& text) {
 void HandleMessage(void* raw) {
     std::unique_ptr<UiMessage> message(static_cast<UiMessage*>(raw));
     if (!message || message->generation != s_generation.load(std::memory_order_acquire) || !s_root) return;
+    if (message->authentication_required) {
+        ScreenLoadReplace(CreateArticleLoginScreen());
+        return;
+    }
     const size_t previous_count = s_rows.size();
     if (message->append) {
         for (auto& row : message->rows) {
@@ -303,6 +315,8 @@ void RunArticleListWorker(std::unique_ptr<WorkerArg> arg) {
         for (const auto& item : cached) message->rows.push_back({item, IsCached(arg->account_id, item.review_id)});
         message->status = cache_ok && !cached.empty() ? "联网获取失败，已显示缓存：" : "联网获取失败：";
         message->status += reader::weread::ErrorText(error);
+        message->authentication_required = error == reader::weread::Error::kSessionExpired ||
+                                           error == reader::weread::Error::kLoginRequired;
         message->next_offset = arg->offset;
         message->can_load_more = false;
         Post(std::move(message));
@@ -365,7 +379,13 @@ void StartWorker(uint32_t offset) {
     arg.release();
 }
 
-void OnRefresh(lv_event_t*) { StartWorker(0); }
+void OnRefresh(lv_event_t*) {
+    if (!s_has_local_session) {
+        ScreenLoadReplace(CreateArticleLoginScreen());
+        return;
+    }
+    StartWorker(0);
+}
 void OnBack(lv_event_t*) {
     s_rows.clear();
     ScreenLoadReplace(CreateWeReadShelfScreen());
@@ -411,6 +431,10 @@ void OnScreenDeleted(lv_event_t* event) {
 
 lv_obj_t* CreateScreen(const std::string& account_id, const std::string& account_title, bool restore) {
     restore = restore && s_account_id == account_id && !s_rows.empty();
+    const bool has_local_session = reader::weread::WeReadService{}.IsLoggedIn();
+    s_has_local_session = has_local_session;
+    const std::string display_title = (account_title.empty() ? "公众号文章" : account_title) +
+                                      (has_local_session ? "（已登录）" : "（未登录）");
     s_account_id = account_id;
     s_account_title = account_title;
     auto& app = Book_State();
@@ -446,7 +470,7 @@ lv_obj_t* CreateScreen(const std::string& account_id, const std::string& account
     lv_obj_set_style_pad_column(header, UiSx(8), 0);
     lv_obj_remove_flag(header, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t* title = lv_label_create(header);
-    lv_label_set_text(title, account_title.empty() ? "公众号文章" : account_title.c_str());
+    lv_label_set_text(title, display_title.c_str());
     lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
     lv_obj_set_width(title, 0);
     lv_obj_set_flex_grow(title, 1);
@@ -478,7 +502,8 @@ lv_obj_t* CreateScreen(const std::string& account_id, const std::string& account
     lv_obj_set_style_border_color(s_more_button, lv_color_black(), 0);
     lv_obj_set_style_text_color(lv_obj_get_child(s_more_button, 0), lv_color_black(), 0);
     lv_obj_add_flag(s_more_button, LV_OBJ_FLAG_HIDDEN);
-    s_refresh_button = make_button(header, "刷新", UiSx(82), LV_ALIGN_RIGHT_MID, 0, OnRefresh);
+    s_refresh_button = make_button(header, has_local_session ? "刷新" : "登录微信读书",
+                                   has_local_session ? UiSx(82) : UiSx(124), LV_ALIGN_RIGHT_MID, 0, OnRefresh);
 
     const lv_coord_t content_top = status_bar.height + UiSy(70);
     lv_obj_t* content = lv_obj_create(root);
@@ -538,7 +563,13 @@ lv_obj_t* CreateScreen(const std::string& account_id, const std::string& account
         s_can_load_more = false;
         s_selected_id.clear();
         s_error.clear();
-        StartWorker(0);
+        if (has_local_session) {
+            StartWorker(0);
+        } else {
+            s_error = "请登录微信读书后刷新文章列表";
+            SetListError(s_error);
+            RenderPage();
+        }
     }
     return root;
 }
@@ -551,4 +582,9 @@ lv_obj_t* CreateWeReadArticlesScreen(const char* account_id, const char* account
 lv_obj_t* CreateWeReadArticlesScreenFromState() {
     const auto& shelf = Book_State().shelf;
     return CreateScreen(shelf.we_read_article_account_id, shelf.we_read_article_account_title, true);
+}
+
+lv_obj_t* CreateWeReadArticlesScreenAfterLogin() {
+    const auto& shelf = Book_State().shelf;
+    return CreateScreen(shelf.we_read_article_account_id, shelf.we_read_article_account_title, false);
 }

@@ -12,6 +12,7 @@
 #include "power_policy.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -129,6 +130,7 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
         return {};
 
     auto load_embedded = [&]() {
+        if (metadata_.local_path.empty()) return false;
         SdAccessTransaction access;
         if (!access || SdAccessIsQuiescing()) return false;
         BookInfo info;
@@ -170,6 +172,8 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
                 return {};
             }
         }
+        if (cancelled && cancelled->load(std::memory_order_acquire))
+            return {Code::kCancelled, "cover request cancelled"};
         if (exists) {
             ESP_LOGW(kTag, "invalid cached cover; removing book=%s", book.book_id.c_str());
             SdAccessTransaction access;
@@ -179,6 +183,21 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
     }
     if (cancelled && cancelled->load(std::memory_order_acquire))
         return {Code::kCancelled, "cover request cancelled"};
+
+    const std::string missing_path = cache_path.empty() ? std::string{} : cache_path + ".missing.img";
+    bool missing = false;
+    if (!missing_path.empty()) {
+        SdAccessTransaction access;
+        struct stat st {};
+        missing = access && stat(missing_path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    }
+    if (missing) {
+        if (load_embedded() && !out.empty()) {
+            CacheListThumbnail(list_cache_key.c_str(), max_width, max_height, list_cache_bytes, list_cache_revision, out);
+            return {};
+        }
+        return {Code::kUnavailable, "WeRead cover URL is unavailable"};
+    }
 
     PowerNeedHold network_hold(PowerNeed::OtaDownload);
     if (!Board::GetInstance().EnsureNetworkReady()) {
@@ -191,11 +210,18 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
     }
     std::string error;
     const std::string url = NormalizeCoverUrl(book.cover_url);
+    int status = 0;
     auto downloaded = DownloadHttpToCache(url.c_str(), error, nullptr,
                                           cancelled ? IsCancelled : nullptr,
                                           const_cast<std::atomic<bool>*>(cancelled),
-                                          HttpCacheApp::Books);
+                                          HttpCacheApp::Books, &status);
     if (!downloaded) {
+        if ((status == 404 || status == 410) && !missing_path.empty() && store.EnsureStore()) {
+            SdAccessTransaction access;
+            if (access) {
+                if (FILE* marker = std::fopen(missing_path.c_str(), "wb")) std::fclose(marker);
+            }
+        }
         if (load_embedded() && !out.empty()) {
             CacheListThumbnail(list_cache_key.c_str(), max_width, max_height, list_cache_bytes, list_cache_revision,
                                out);
@@ -222,8 +248,8 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
 reader::book_screen::ShelfCapabilities WeReadShelfModel::Capabilities() const {
     reader::book_screen::ShelfCapabilities c;
     c.requires_sd = true;
-    c.refresh = !offline_only_;
-    c.login = offline_only_;
+    c.refresh = !offline_only_ && !login_required_;
+    c.login = offline_only_ || login_required_;
     return c;
 }
 

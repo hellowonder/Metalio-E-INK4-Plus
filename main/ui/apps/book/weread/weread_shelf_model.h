@@ -26,8 +26,9 @@ private:
 class WeReadShelfModel final : public reader::book_screen::IShelfModel,
                                public std::enable_shared_from_this<WeReadShelfModel> {
 public:
-    explicit WeReadShelfModel(bool sync_on_open = false, bool offline_only = false)
-        : sync_on_open_(sync_on_open), offline_only_(offline_only) {}
+    explicit WeReadShelfModel(bool sync_on_open = false, bool offline_only = false,
+                              bool login_required = false)
+        : sync_on_open_(sync_on_open), offline_only_(offline_only), login_required_(login_required) {}
     reader::book_screen::ShelfCapabilities Capabilities() const override;
     void RequestPage(const std::string& container_id, int page, int page_size,
                      const std::string& query = {}) override;
@@ -54,6 +55,7 @@ private:
     bool cancelled_ = false;
     bool sync_on_open_ = false;
     bool offline_only_ = false;
+    bool login_required_ = false;
     bool page_count_known_ = false;
     int requested_page_ = 0;
     int requested_page_size_ = 9;

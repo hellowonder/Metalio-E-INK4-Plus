@@ -26,7 +26,7 @@ struct HttpTempFile {
 /** @brief 分块下载到临时缓存，不在内存中保留完整响应 */
 std::shared_ptr<HttpTempFile> DownloadHttpToCache(const char* url, std::string& err_out, DownloadGate* gate = nullptr,
                                                   HttpDownloadCancelledFn cancelled = nullptr, void* context = nullptr,
-                                                  HttpCacheApp app = HttpCacheApp::Transfer);
+                                                  HttpCacheApp app = HttpCacheApp::Transfer, int* http_status = nullptr);
 
 using HttpDownloadProgressFn = void (*)(int percent, void* user);
 
@@ -38,4 +38,4 @@ using HttpDownloadProgressFn = void (*)(int percent, void* user);
 bool DownloadHttpToFile(const char* url, const char* tmp_path, const char* expected_sha256, uint64_t expected_total,
                         HttpDownloadProgressFn on_progress, void* progress_user, std::string& err_out,
                         DownloadGate* gate, HttpDownloadCancelledFn cancelled = nullptr, void* context = nullptr,
-                        StorageError* storage_error = nullptr);
+                        StorageError* storage_error = nullptr, int* http_status = nullptr);

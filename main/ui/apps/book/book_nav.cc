@@ -763,7 +763,7 @@ static void PublishReaderPage(std::unique_ptr<ReaderPageResult> output) {
         } else if (result->kind != BookNavKind::kRefresh) {
             InvalidateReaderPagePrefetch();
         }
-        st.reader.session->SaveProgress();
+        if (moved) st.reader.session->SaveProgress(true);
         if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings) {
             RequestSettingsSheetPaint();
         }

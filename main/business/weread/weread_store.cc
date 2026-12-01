@@ -149,6 +149,19 @@ bool RemoveTree(const std::string& path) {
     return (rmdir(path.c_str()) == 0 || errno == ENOENT) && ok;
 }
 
+bool RemoveMatchingTrees(const std::string& directory_path, const std::string& prefix) {
+    DIR* directory = opendir(directory_path.c_str());
+    if (!directory) return errno == ENOENT;
+    bool ok = true;
+    while (auto* entry = readdir(directory)) {
+        const std::string name = entry->d_name;
+        if (name == "." || name == ".." || name.compare(0, prefix.size(), prefix) != 0) continue;
+        if (!RemoveTree(directory_path + "/" + name)) ok = false;
+    }
+    if (closedir(directory) != 0) ok = false;
+    return ok;
+}
+
 bool RemoveMatchingFiles(const std::string& directory_path, const std::string& prefix,
                          const std::string& suffix) {
     DIR* directory = opendir(directory_path.c_str());
@@ -461,6 +474,7 @@ bool WeReadStore::ClearBookCache(const RemoteBook& book) const {
     }
     const std::string id_suffix = "-" + book.book_id + ".epub";
     const bool epub_ok = RemoveMatchingFiles(SD_PATH_WEREAD_BOOKS, "", id_suffix);
+    const bool resume_ok = RemoveMatchingTrees(SD_PATH_WEREAD_BOOKS, ".resume-" + book.book_id + "-");
     const bool cover_ok = RemoveMatchingFiles(std::string(SD_PATH_WEREAD_STATE) + "/covers",
                                                book.book_id + "-", ".img");
     const bool directory_ok = RemoveTree(BookCacheDirectory(book.book_id));
@@ -468,7 +482,7 @@ bool WeReadStore::ClearBookCache(const RemoteBook& book) const {
     const bool article_dir_ok = RemoveTree(article_dir);
     const std::string article_index = std::string(SD_PATH_WEREAD_STATE) + "/articles-" + book.book_id + ".bin";
     const bool article_index_ok = unlink(article_index.c_str()) == 0 || errno == ENOENT;
-    const bool ok = epub_ok && cover_ok && directory_ok && article_dir_ok && article_index_ok;
+    const bool ok = epub_ok && resume_ok && cover_ok && directory_ok && article_dir_ok && article_index_ok;
     if (ok) ESP_LOGI(TAG, "ClearBookCache ok book=%s", book.book_id.c_str());
     else ESP_LOGW(TAG, "ClearBookCache incomplete book=%s", book.book_id.c_str());
     return ok;

@@ -756,6 +756,30 @@ std::string BookSession::ProgressPath(const char* book_path) {
     return BookStoragePath(book_path, ".pos");
 }
 
+namespace {
+std::string PageTurnTimePath(const std::string& progress_path) {
+    return progress_path + ".turn";
+}
+
+void SavePageTurnTime(const std::string& progress_path) {
+    const time_t now = std::time(nullptr);
+    if (progress_path.empty() || now <= 0) return;
+    const auto path = PageTurnTimePath(progress_path);
+    std::unique_ptr<FILE, decltype(&fclose)> file(std::fopen(path.c_str(), "wb"), fclose);
+    if (!file) return;
+    const int64_t value = static_cast<int64_t>(now);
+    if (std::fwrite(&value, sizeof(value), 1, file.get()) == 1) std::fflush(file.get());
+}
+
+int64_t LoadPageTurnTime(const std::string& progress_path) {
+    if (progress_path.empty()) return 0;
+    std::unique_ptr<FILE, decltype(&fclose)> file(std::fopen(PageTurnTimePath(progress_path).c_str(), "rb"), fclose);
+    if (!file) return 0;
+    int64_t value = 0;
+    return std::fread(&value, sizeof(value), 1, file.get()) == 1 && value > 0 ? value : 0;
+}
+}  // namespace
+
 static bool IsProgressMagic(const char magic[4]) {
     return std::memcmp(magic, "POS1", 4) == 0 || std::memcmp(magic, "POS2", 4) == 0 ||
            std::memcmp(magic, "POS3", 4) == 0 || std::memcmp(magic, "POS4", 4) == 0;
@@ -1292,7 +1316,7 @@ void BookSession::StopReadingClock() {
     reading_clock_since_us_ = 0;
 }
 
-bool BookSession::SaveProgress() {
+bool BookSession::SaveProgress(bool notify_remote) {
     if (!open_ || info_.path.empty()) {
         return false;
     }
@@ -1339,8 +1363,9 @@ bool BookSession::SaveProgress() {
 #endif
     if (!ok) {
         LogProgressFailure("enqueue");
-    } else if (progress_saved_fn_ != nullptr) {
-        progress_saved_fn_(*this, progress_saved_user_);
+    } else {
+        if (notify_remote) SavePageTurnTime(path);
+        if (notify_remote && progress_saved_fn_ != nullptr) progress_saved_fn_(*this, progress_saved_user_);
     }
     return ok;
 }
@@ -1381,6 +1406,8 @@ uint32_t BookSession::PeekReadingSeconds(const char* book_path) {
 int64_t BookSession::SavedReadingPositionTime(const char* book_path) {
     if (!book_path || !*book_path) return 0;
     const std::string path = ProgressPath(book_path);
+    const int64_t page_turn = LoadPageTurnTime(path);
+    if (page_turn > 0) return page_turn;
     struct stat st {};
     return !path.empty() && stat(path.c_str(), &st) == 0 ? static_cast<int64_t>(st.st_mtime) : 0;
 }

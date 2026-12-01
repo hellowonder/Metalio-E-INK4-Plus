@@ -165,8 +165,11 @@ FirmwareCheckResult FirmwareUpdate::QueryVersion(const std::function<bool()>& st
 
 bool FirmwareUpdate::RequestVersionCheck(std::function<bool()> still_needed,
                                          std::function<void(FirmwareCheckResult)> completed) try {
+    if (!UpdateCheckEnabled() || !completed) {
+        return false;
+    }
     bool idle = false;
-    if (!completed || !checking_.compare_exchange_strong(idle, true)) {
+    if (!checking_.compare_exchange_strong(idle, true)) {
         return false;
     }
     if (!TaskExecutor::Schedule(
@@ -187,6 +190,12 @@ bool FirmwareUpdate::RequestVersionCheck(std::function<bool()> still_needed,
 }
 
 bool FirmwareUpdate::CheckVersion() try {
+    if (!UpdateCheckEnabled()) {
+        // 非官方固件：不联网检查官方版本，也不弹升级确认框；标记已处理避免周期重试。
+        version_checked_.store(true, std::memory_order_release);
+        ESP_LOGI(TAG, "official firmware update check disabled by build");
+        return true;
+    }
     bool idle = false;
     if (prepare_update_ == nullptr || !Board::GetInstance().IsNetworkReady() ||
         !checking_.compare_exchange_strong(idle, true)) {

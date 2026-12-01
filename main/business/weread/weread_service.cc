@@ -13,6 +13,8 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #include <algorithm>
 #include <cctype>
@@ -327,7 +329,8 @@ bool WeReadService::UpdateCookies(const std::string& set_cookie) {
  */
 bool WeReadService::Request(const char* method, const std::string& path, const std::string& body,
                             std::string& response, int& status, bool allow_unauthenticated,
-                            const char* referer, const char* epub_path, bool stream_response_to_file) {
+                            const char* referer, const char* epub_path, bool stream_response_to_file,
+                            int timeout_ms) {
     const int64_t started_us = esp_timer_get_time();
     response.clear();
     status = 0;
@@ -347,8 +350,9 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
         ESP_LOGW(TAG, "HTTP client unavailable method=%s", method);
         return false;
     }
-    http->SetTimeout(kRequestTimeoutMs);
-    http->SetRequestDeadline(started_us + static_cast<int64_t>(kRequestTimeoutMs) * 1000);
+    const int effective_timeout_ms = timeout_ms > 0 ? timeout_ms : kRequestTimeoutMs;
+    http->SetTimeout(effective_timeout_ms);
+    http->SetRequestDeadline(started_us + static_cast<int64_t>(effective_timeout_ms) * 1000);
     ApiApplyCommonHeaders(http.get());
     http->SetHeader("User-Agent", kAgent);
     http->SetHeader("Referer", referer ? referer : kReferer);
@@ -487,6 +491,10 @@ bool WeReadService::Request(const char* method, const std::string& path, const s
              content_type.empty() ? "(missing)" : content_type.c_str(),
              static_cast<long long>((esp_timer_get_time() - started_us) / 1000));
     return true;
+}
+
+bool WeReadService::DownloadCover(const std::string& url, const char* output_path) {
+    return DownloadImage(url, kReferer, output_path);
 }
 
 /**
@@ -995,7 +1003,21 @@ bool WeReadService::GetProgress(const std::string& book_id, RemoteProgress& out,
                   static_cast<long long>(esp_timer_get_time()));
     std::string response;
     int status = 0;
-    if (!Request("GET", path, {}, response, status)) {
+    bool requested = false;
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        response.clear();
+        status = 0;
+        if (Request("GET", path, {}, response, status, false, nullptr, nullptr, false, 3000)) {
+            requested = true;
+            break;
+        }
+        if (last_error_ == Error::kNetwork && attempt < 2) {
+            vTaskDelay(pdMS_TO_TICKS(400));
+            continue;
+        }
+        break;
+    }
+    if (!requested) {
         error = last_error_;
         return false;
     }

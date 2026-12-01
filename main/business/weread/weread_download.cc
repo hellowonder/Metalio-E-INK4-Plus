@@ -81,6 +81,29 @@ std::string Digest(std::string_view value) {
     return out;
 }
 
+/** 增量计算续传目录标识，避免把整份目录拼成一个大字符串。 */
+std::string ResumeSignature(const std::string& book_id, const std::vector<Chapter>& chapters) {
+    md5_context_t context;
+    uint8_t digest[16];
+    esp_rom_md5_init(&context);
+    const auto update = [&](const void* data, size_t size) {
+        if (size) esp_rom_md5_update(&context, data, size);
+    };
+    update(book_id.data(), book_id.size());
+    const std::string count = std::to_string(chapters.size());
+    update(count.data(), count.size());
+    for (const auto& chapter : chapters) {
+        update(chapter.uid.data(), chapter.uid.size());
+        update("\0", 1);
+        update(chapter.title.data(), chapter.title.size());
+        update("\0", 1);
+    }
+    esp_rom_md5_final(digest, &context);
+    std::string out;
+    for (auto byte : digest) out += Hex(byte, 2);
+    return out;
+}
+
 // 将书籍或章节 ID 转换为 Web 阅读接口要求的不透明 ID。数字 ID 按每组九位编码；
 // 其他 ID 按字节编码。摘要片段用于标识格式并提供校验信息。
 std::string ReaderId(const std::string &id) {
@@ -252,39 +275,255 @@ std::string WebAppId() {
 }
 
 /**
- * 递归读取 chapterInfos 不同响应结构中的章节记录。
- * UID 无效时整体解析失败，避免本地 EPUB 章节顺序与远端映射悄然错位。
+ * 流式读取 chapterInfos。目录响应可能有上百 KB，完整 cJSON 树会在 ESP32
+ * 内部堆上放大数倍并触发 OOM；这里只保留当前对象需要的字段。
  */
-bool ReadToc(const cJSON *node, std::vector<Chapter> &chapters) {
-    if (!node) return false;
-    if (cJSON_IsArray(node)) {
-        for (auto *item = node->child; item; item = item->next)
-            if (!ReadToc(item, chapters)) return false;
-    } else if (auto *id = cJSON_GetObjectItemCaseSensitive(node, "chapterUid")) {
-        std::string uid;
-        if (cJSON_IsString(id))
-            uid = id->valuestring;
-        else if (cJSON_IsNumber(id) && id->valueint >= 0)
-            uid = std::to_string(id->valueint);
-        if (uid.empty() || uid.size() > 32 || uid.find_first_not_of("0123456789") != std::string::npos)
+class TocJsonReader {
+public:
+    TocJsonReader(std::string_view text, std::vector<Chapter>& chapters)
+        : p_(text.data()), end_(text.data() + text.size()), chapters_(chapters) {}
+
+    bool Parse(int& error_code) {
+        error_code_ = 0;
+        SkipSpace();
+        if (!ParseValue(nullptr, {}, 0)) return false;
+        SkipSpace();
+        error_code = error_code_;
+        return p_ == end_;
+    }
+
+private:
+    struct Frame {
+        std::string uid, title;
+        uint32_t word_count = 0;
+        uint32_t chapter_index = UINT32_MAX;
+        bool paid = false;
+        bool has_uid = false;
+    };
+
+    void SkipSpace() {
+        while (p_ < end_ && std::isspace(static_cast<unsigned char>(*p_))) ++p_;
+    }
+
+    bool ParseValue(Frame* frame, const std::string& key, int depth) {
+        if (depth > 32 || p_ >= end_) return false;
+        if (*p_ == '{') return ParseObject(depth + 1);
+        if (*p_ == '[') return ParseArray(depth + 1);
+        std::string value;
+        bool quoted = false;
+        if (*p_ == '"') {
+            if (!ParseString(value)) return false;
+            quoted = true;
+        } else if (*p_ == 't') {
+            if (end_ - p_ < 4 || std::string_view(p_, 4) != "true") return false;
+            value = "true";
+            p_ += 4;
+        } else if (*p_ == 'f') {
+            if (end_ - p_ < 5 || std::string_view(p_, 5) != "false") return false;
+            value = "false";
+            p_ += 5;
+        } else if (*p_ == 'n') {
+            if (end_ - p_ < 4 || std::string_view(p_, 4) != "null") return false;
+            p_ += 4;
+            return true;
+        } else if (!ParseNumber(value)) {
             return false;
-        auto title = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(node, "title"));
-        auto *words = cJSON_GetObjectItemCaseSensitive(node, "wordCount");
-        auto *chapter_index = cJSON_GetObjectItemCaseSensitive(node, "chapterIdx");
-        auto *paid = cJSON_GetObjectItemCaseSensitive(node, "paid");
-        const bool is_paid = cJSON_IsTrue(paid) || (cJSON_IsNumber(paid) && paid->valueint != 0) ||
-                             (cJSON_IsString(paid) && paid->valuestring && std::atoi(paid->valuestring) != 0);
-        chapters.push_back({uid, title ? title : uid,
-                            cJSON_IsNumber(words) && words->valuedouble > 0
-                                ? static_cast<uint32_t>(words->valuedouble) : 0,
-                            cJSON_IsNumber(chapter_index) && chapter_index->valuedouble >= 0
-                                ? static_cast<uint32_t>(chapter_index->valuedouble) : UINT32_MAX,
-                            is_paid});
-    } else {
-        for (auto key : {"data", "updated", "chapterInfos"}) {
-            if (auto *child = cJSON_GetObjectItemCaseSensitive(node, key)) return ReadToc(child, chapters);
+        }
+        return frame ? Assign(*frame, key, value, quoted) : true;
+    }
+
+    bool ParseObject(int depth) {
+        if (*p_++ != '{') return false;
+        Frame frame;
+        SkipSpace();
+        if (p_ < end_ && *p_ == '}') {
+            ++p_;
+            return Finish(frame);
+        }
+        for (;;) {
+            std::string key;
+            if (!ParseString(key)) return false;
+            SkipSpace();
+            if (p_ >= end_ || *p_++ != ':') return false;
+            SkipSpace();
+            if (!ParseValue(&frame, key, depth)) return false;
+            SkipSpace();
+            if (p_ < end_ && *p_ == ',') {
+                ++p_;
+                SkipSpace();
+                continue;
+            }
+            if (p_ < end_ && *p_ == '}') {
+                ++p_;
+                return Finish(frame);
+            }
+            return false;
         }
     }
+
+    bool ParseArray(int depth) {
+        if (*p_++ != '[') return false;
+        SkipSpace();
+        if (p_ < end_ && *p_ == ']') {
+            ++p_;
+            return true;
+        }
+        for (;;) {
+            if (!ParseValue(nullptr, {}, depth)) return false;
+            SkipSpace();
+            if (p_ < end_ && *p_ == ',') {
+                ++p_;
+                SkipSpace();
+                continue;
+            }
+            if (p_ < end_ && *p_ == ']') {
+                ++p_;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    bool ParseNumber(std::string& out) {
+        const char* start = p_;
+        if (p_ < end_ && *p_ == '-') ++p_;
+        while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
+        if (p_ < end_ && *p_ == '.') {
+            ++p_;
+            while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
+        }
+        if (p_ < end_ && (*p_ == 'e' || *p_ == 'E')) {
+            ++p_;
+            if (p_ < end_ && (*p_ == '+' || *p_ == '-')) ++p_;
+            while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
+        }
+        if (p_ == start) return false;
+        out.assign(start, p_);
+        return true;
+    }
+
+    static void AppendUtf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7f) {
+            out += static_cast<char>(cp);
+        } else if (cp <= 0x7ff) {
+            out += static_cast<char>(0xc0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3f));
+        } else if (cp <= 0xffff) {
+            out += static_cast<char>(0xe0 | (cp >> 12));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
+            out += static_cast<char>(0x80 | (cp & 0x3f));
+        } else {
+            out += static_cast<char>(0xf0 | (cp >> 18));
+            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
+            out += static_cast<char>(0x80 | (cp & 0x3f));
+        }
+    }
+
+    bool ParseHex4(uint32_t& value) {
+        if (end_ - p_ < 4) return false;
+        value = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = *p_++;
+            value <<= 4;
+            if (c >= '0' && c <= '9') value |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') value |= static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') value |= static_cast<uint32_t>(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
+    bool ParseString(std::string& out) {
+        out.clear();
+        if (p_ >= end_ || *p_++ != '"') return false;
+        while (p_ < end_) {
+            const unsigned char c = static_cast<unsigned char>(*p_++);
+            if (c == '"') return true;
+            if (c < 0x20) return false;
+            if (c != '\\') {
+                out += static_cast<char>(c);
+                continue;
+            }
+            if (p_ >= end_) return false;
+            const char escape = *p_++;
+            switch (escape) {
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                case '/': out += '/'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case 'n': out += '\n'; break;
+                case 'r': out += '\r'; break;
+                case 't': out += '\t'; break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!ParseHex4(cp)) return false;
+                    if (cp >= 0xd800 && cp <= 0xdbff && end_ - p_ >= 6 && p_[0] == '\\' && p_[1] == 'u') {
+                        p_ += 2;
+                        uint32_t low = 0;
+                        if (!ParseHex4(low) || low < 0xdc00 || low > 0xdfff) return false;
+                        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    AppendUtf8(out, cp);
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    static uint32_t ParseU32(const std::string& value) {
+        if (value.empty()) return 0;
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
+        return end && *end == '\0' ? static_cast<uint32_t>(parsed) : 0;
+    }
+
+    bool Assign(Frame& frame, const std::string& key, const std::string& value, bool quoted) {
+        if (key == "errcode" || key == "errCode") {
+            error_code_ = std::atoi(value.c_str());
+        } else if (key == "chapterUid") {
+            if (value.empty() || value.size() > 32 ||
+                value.find_first_not_of("0123456789") != std::string::npos) return false;
+            frame.uid = value;
+            frame.has_uid = true;
+        } else if (key == "title" && quoted) {
+            frame.title = value;
+        } else if (key == "wordCount") {
+            frame.word_count = ParseU32(value);
+        } else if (key == "chapterIdx") {
+            frame.chapter_index = ParseU32(value);
+        } else if (key == "paid") {
+            frame.paid = value == "true" || (!quoted && value != "false" && std::atoi(value.c_str()) != 0) ||
+                         (quoted && std::atoi(value.c_str()) != 0);
+        }
+        return true;
+    }
+
+    bool Finish(const Frame& frame) {
+        if (!frame.has_uid) return true;
+        chapters_.push_back({frame.uid, frame.title.empty() ? frame.uid : frame.title, frame.word_count,
+                             frame.chapter_index, frame.paid});
+        return true;
+    }
+
+    const char* p_;
+    const char* end_;
+    std::vector<Chapter>& chapters_;
+    int error_code_ = 0;
+};
+
+bool ParseTocJson(std::string_view text, std::vector<Chapter>& chapters, int* error_code = nullptr) {
+    chapters.clear();
+    int code = 0;
+    TocJsonReader reader(text, chapters);
+    if (!reader.Parse(code)) {
+        chapters.clear();
+        return false;
+    }
+    if (error_code) *error_code = code;
     return true;
 }
 
@@ -432,6 +671,156 @@ bool DetectImageFormat(const char* path, ImageFormat& format) {
 }
 
 size_t FileSize(const char* path);
+bool CopyFile(const char* source, const char* destination);
+
+/** 读取小文件；超过 max_bytes 视为无效，避免异常状态文件占用堆内存。 */
+bool ReadSmallTextFile(const std::string& path, std::string& out, size_t max_bytes) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
+    if (!file) return false;
+    out.clear();
+    std::array<char, 256> buffer{};
+    for (;;) {
+        const size_t got = fread(buffer.data(), 1, buffer.size(), file.get());
+        if (got) {
+            if (out.size() + got > max_bytes) return false;
+            out.append(buffer.data(), got);
+        }
+        if (got < buffer.size()) {
+            if (ferror(file.get())) return false;
+            break;
+        }
+    }
+    return true;
+}
+
+bool WriteSmallTextFile(const std::string& path, const std::string& text) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "wb"), fclose);
+    if (!file) return false;
+    return fwrite(text.data(), 1, text.size(), file.get()) == text.size() && fflush(file.get()) == 0;
+}
+
+bool IsRegularFile(const std::string& path) {
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+/** 微信读书在章节 token 失效时可能以 HTTP 200 返回一个空对象。 */
+bool FileIsEmptyJsonObject(const char* path) {
+    std::string text;
+    if (!ReadSmallTextFile(path, text, 32)) return false;
+    const char* p = text.c_str();
+    while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p++ != '{') return false;
+    while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p++ != '}') return false;
+    while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    return *p == '\0';
+}
+
+/** 流式章节响应也可能是较小的 JSON 错误对象；返回其中的 API 错误码。 */
+int FileApiErrorCode(const char* path) {
+    if (FileSize(path) > 4096) return 0;
+    std::string text;
+    if (!ReadSmallTextFile(path, text, 4096)) return 0;
+    Json json(cJSON_Parse(text.c_str()), cJSON_Delete);
+    return ApiErrorCode(json.get());
+}
+
+/** 断点续传缓存中记录的正文图片；文件名相对于当前书籍的续传目录。 */
+struct CachedImage {
+    std::string href;
+    std::string media_type;
+    std::string filename;
+};
+
+/** 每行格式：EPUB 内路径<TAB>媒体类型<TAB>缓存文件名。 */
+bool ParseCachedImages(const std::string& text, std::vector<CachedImage>& images) {
+    images.clear();
+    size_t begin = 0;
+    while (begin < text.size()) {
+        size_t end = text.find('\n', begin);
+        if (end == std::string::npos) end = text.size();
+        if (end > begin) {
+            const std::string line = text.substr(begin, end - begin);
+            const size_t first = line.find('\t');
+            const size_t second = first == std::string::npos ? std::string::npos : line.find('\t', first + 1);
+            if (first == std::string::npos || second == std::string::npos) return false;
+            CachedImage image;
+            image.href = line.substr(0, first);
+            image.media_type = line.substr(first + 1, second - first - 1);
+            image.filename = line.substr(second + 1);
+            if (!image.href.starts_with("images/") || image.media_type.empty() || image.filename.empty() ||
+                image.filename.find('/') != std::string::npos || image.filename.find('\\') != std::string::npos)
+                return false;
+            images.push_back(std::move(image));
+        }
+        begin = end + 1;
+    }
+    return true;
+}
+
+std::string CachedChapterXhtmlPath(const std::string& dir, size_t index) {
+    return dir + "/c" + std::to_string(index + 1) + ".xhtml";
+}
+std::string CachedChapterImagesPath(const std::string& dir, size_t index) {
+    return dir + "/c" + std::to_string(index + 1) + ".images";
+}
+std::string CachedChapterDonePath(const std::string& dir, size_t index) {
+    return dir + "/c" + std::to_string(index + 1) + ".done";
+}
+
+/** 已完成章节必须同时具备正文、图片清单和最后写入的完成标记。 */
+bool LoadCachedChapter(const std::string& dir, size_t index, std::vector<CachedImage>& images) {
+    const auto xhtml = CachedChapterXhtmlPath(dir, index);
+    const auto meta = CachedChapterImagesPath(dir, index);
+    const auto done = CachedChapterDonePath(dir, index);
+    if (!IsRegularFile(done) || FileSize(xhtml.c_str()) == 0 || !IsRegularFile(xhtml) || !IsRegularFile(meta)) {
+        return false;
+    }
+    std::string text;
+    if (!ReadSmallTextFile(meta, text, 16 * 1024) || !ParseCachedImages(text, images)) return false;
+    for (const auto& image : images) {
+        const auto path = dir + "/" + image.filename;
+        if (!IsRegularFile(path) || FileSize(path.c_str()) == 0) return false;
+    }
+    return true;
+}
+
+bool SaveCachedChapter(const std::string& dir, size_t index, const std::string& xhtml_path,
+                       const std::vector<CachedImage>& images) {
+    std::string meta;
+    for (const auto& image : images) {
+        meta += image.href;
+        meta += '\t';
+        meta += image.media_type;
+        meta += '\t';
+        meta += image.filename;
+        meta += '\n';
+    }
+    const auto meta_path = CachedChapterImagesPath(dir, index);
+    const auto xhtml = CachedChapterXhtmlPath(dir, index);
+    const auto done = CachedChapterDonePath(dir, index);
+    remove(done.c_str());
+    if (!WriteSmallTextFile(meta_path, meta) || !CopyFile(xhtml_path.c_str(), xhtml.c_str())) return false;
+    return WriteSmallTextFile(done, "1\n");
+}
+
+void RemoveCachedChapter(const std::string& dir, size_t index) {
+    std::vector<CachedImage> images;
+    std::string text;
+    if (ReadSmallTextFile(CachedChapterImagesPath(dir, index), text, 16 * 1024) &&
+        ParseCachedImages(text, images)) {
+        for (const auto& image : images) remove((dir + "/" + image.filename).c_str());
+    }
+    remove(CachedChapterXhtmlPath(dir, index).c_str());
+    remove(CachedChapterImagesPath(dir, index).c_str());
+    remove(CachedChapterDonePath(dir, index).c_str());
+}
+
+void RemoveResumeCache(const std::string& dir, size_t chapter_count) {
+    for (size_t i = 0; i < chapter_count; ++i) RemoveCachedChapter(dir, i);
+    rmdir(dir.c_str());
+}
 
 /** 验证分片头部的 MD5；校验对象是头部之后的编码载荷。 */
 bool ValidateShardFile(const char* path, const char** failure_reason = nullptr) {
@@ -1040,57 +1429,111 @@ bool PlainTextToXhtml(const char* source, const char* destination, const std::st
 }
 } // namespace
 
-/**
- * 获取进度上报所需的当前目录和 Web 阅读器令牌。
- * 此函数会阻塞执行网络请求，必须由阅读器准备 worker 调用。
- */
-bool WeReadService::LoadProgressContext(const std::string& book_id, ProgressContext& out, Error& error) {
-    out = {};
-    error = Error::kNone;
-    if (!SafeBookId(book_id)) { error = last_error_ = Error::kInvalidBook; return false; }
-    std::string response;
-    int status = 0;
-    if (!Request("POST", "/web/book/chapterInfos", "{\"bookIds\":[\"" + book_id + "\"]}",
-                 response, status) || status != 200) {
-        if (status == 401) ClearSession();
-        error = last_error_ == Error::kNone ? Error::kNetwork : last_error_;
-        ESP_LOGW("WeRead", "progress context TOC request failed book=%s status=%d error=%d",
-                 book_id.c_str(), status, static_cast<int>(error));
-        return false;
-    }
-    Json toc(cJSON_ParseWithLength(response.c_str(), response.size()), cJSON_Delete);
-    if (ApiErrorCode(toc.get()) == -2012) {
-        ClearSession();
-        error = last_error_ = Error::kSessionExpired;
-        out = {};
-        return false;
-    }
-    std::vector<Chapter> chapters;
-    if (!toc || !ReadToc(toc.get(), chapters) || chapters.empty()) {
-        error = last_error_ = Error::kProtocol;
-        ESP_LOGW("WeRead", "progress context: invalid chapter list bytes=%u", static_cast<unsigned>(response.size()));
-        return false;
-    }
-    out.chapter_uids.reserve(chapters.size());
+namespace {
+constexpr uint32_t kTocContextMagic = 0x31585457;  // WTX1
+constexpr uint16_t kTocContextVersion = 2;
+
+std::string TocContextPath(const std::string& book_id) {
+    WeReadStore store;
+    const std::string dir = store.BookCacheDirectory(book_id);
+    return dir.empty() ? std::string{} : dir + "/toc-context.bin";
+}
+
+bool SaveChapterContext(const std::string& book_id, const std::vector<Chapter>& chapters) {
+    if (chapters.empty() || chapters.size() > 100000) return false;
+    const std::string path = TocContextPath(book_id);
+    if (path.empty()) return false;
+    const std::string directory = path.substr(0, path.rfind('/'));
+    if (!SdEnsureDir(directory.c_str())) return false;
+    const std::string temporary = path + ".tmp";
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(temporary.c_str(), "wb"), fclose);
+    if (!file) return false;
+    const uint32_t magic = kTocContextMagic;
+    const uint16_t version = kTocContextVersion;
+    const uint16_t reserved = 0;
+    const uint32_t count = static_cast<uint32_t>(chapters.size());
+    bool ok = fwrite(&magic, sizeof(magic), 1, file.get()) == 1 &&
+              fwrite(&version, sizeof(version), 1, file.get()) == 1 &&
+              fwrite(&reserved, sizeof(reserved), 1, file.get()) == 1 &&
+              fwrite(&count, sizeof(count), 1, file.get()) == 1;
     for (const auto& chapter : chapters) {
-        out.chapter_uids.push_back(chapter.uid);
-        out.chapter_word_counts.push_back(chapter.word_count);
-        out.chapter_indices.push_back(chapter.chapter_index == UINT32_MAX
-                                          ? static_cast<uint32_t>(out.chapter_indices.size())
-                                          : chapter.chapter_index);
+        const uint32_t uid_length = static_cast<uint32_t>(chapter.uid.size());
+        const uint32_t title_length = static_cast<uint32_t>(chapter.title.size());
+        ok = ok && uid_length <= 32 && title_length <= 512 &&
+             fwrite(&uid_length, sizeof(uid_length), 1, file.get()) == 1 &&
+             fwrite(chapter.uid.data(), 1, uid_length, file.get()) == uid_length &&
+             fwrite(&title_length, sizeof(title_length), 1, file.get()) == 1 &&
+             (title_length == 0 || fwrite(chapter.title.data(), 1, title_length, file.get()) == title_length) &&
+             fwrite(&chapter.word_count, sizeof(chapter.word_count), 1, file.get()) == 1 &&
+             fwrite(&chapter.chapter_index, sizeof(chapter.chapter_index), 1, file.get()) == 1;
+        if (!ok) break;
     }
-    const auto path = "/web/reader/" + ReaderId(book_id) + "k" + ReaderId(chapters.front().uid);
-    const auto referer = "https://weread.qq.com" + path;
-    if (!Request("GET", path, {}, response, status, false, referer.c_str()) || status != 200) {
-        if (status == 401) ClearSession();
-        error = last_error_ == Error::kNone ? Error::kNetwork : last_error_;
-        ESP_LOGW("WeRead", "progress context reader request failed book=%s status=%d error=%d",
-                 book_id.c_str(), status, static_cast<int>(error));
-        out = {};
+    ok = ok && fflush(file.get()) == 0;
+    file.reset();
+    if (!ok) {
+        remove(temporary.c_str());
         return false;
     }
+    WeReadStore store;
+    if (!store.AtomicReplace(temporary, path)) {
+        remove(temporary.c_str());
+        return false;
+    }
+    ESP_LOGI("WeRead", "saved chapter context cache book=%s chapters=%u", book_id.c_str(),
+             static_cast<unsigned>(chapters.size()));
+    return true;
+}
+
+bool LoadChapterContext(const std::string& book_id, ProgressContext& out) {
+    const std::string path = TocContextPath(book_id);
+    if (path.empty()) return false;
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
+    if (!file) return false;
+    uint32_t magic = 0, count = 0;
+    uint16_t version = 0, reserved = 0;
+    if (fread(&magic, sizeof(magic), 1, file.get()) != 1 || fread(&version, sizeof(version), 1, file.get()) != 1 ||
+        fread(&reserved, sizeof(reserved), 1, file.get()) != 1 || fread(&count, sizeof(count), 1, file.get()) != 1 ||
+        magic != kTocContextMagic || version != kTocContextVersion || count == 0 || count > 100000) {
+        return false;
+    }
+    out = {};
+    out.chapter_uids.reserve(count);
+    out.chapter_word_counts.reserve(count);
+    out.chapter_indices.reserve(count);
+    out.chapter_titles.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t uid_length = 0, title_length = 0, word_count = 0, chapter_index = 0;
+        if (fread(&uid_length, sizeof(uid_length), 1, file.get()) != 1 || uid_length == 0 || uid_length > 32) {
+            out = {};
+            return false;
+        }
+        std::string uid(uid_length, '\0');
+        if (fread(uid.data(), 1, uid_length, file.get()) != uid_length ||
+            uid.find_first_not_of("0123456789") != std::string::npos ||
+            fread(&title_length, sizeof(title_length), 1, file.get()) != 1 || title_length > 512) {
+            out = {};
+            return false;
+        }
+        std::string title(title_length, '\0');
+        if ((title_length && fread(title.data(), 1, title_length, file.get()) != title_length) ||
+            fread(&word_count, sizeof(word_count), 1, file.get()) != 1 ||
+            fread(&chapter_index, sizeof(chapter_index), 1, file.get()) != 1) {
+            out = {};
+            return false;
+        }
+        out.chapter_uids.push_back(std::move(uid));
+        out.chapter_titles.push_back(std::move(title));
+        out.chapter_word_counts.push_back(word_count);
+        out.chapter_indices.push_back(chapter_index);
+    }
+    ESP_LOGI("WeRead", "loaded chapter context cache book=%s chapters=%u", book_id.c_str(),
+             static_cast<unsigned>(out.chapter_uids.size()));
+    return true;
+}
+
+bool ExtractReaderTokens(const std::string& response, ProgressContext& out) {
     // Reader HTML 将初始状态嵌在 JavaScript 中，并非直接返回 JSON。
-    // 这里只提取带引号的标量令牌；不要记录令牌值，它们可用于请求书籍内容和上报进度。
+    // 这里只提取带引号的标量令牌；不要记录令牌值。
     auto extract = [&](const char* key, std::string& value, bool string_required) {
         const std::string needle = std::string("\"") + key + "\"";
         auto pos = response.find(needle);
@@ -1120,17 +1563,103 @@ bool WeReadService::LoadProgressContext(const std::string& book_id, ProgressCont
         value = response.substr(start, pos - start);
         return value != "null";
     };
-    if (!extract("psvts", out.psvts, true) || !extract("token", out.token, true)) {
-        ESP_LOGW("WeRead", "progress context: reader token missing bytes=%u", static_cast<unsigned>(response.size()));
+    if (!extract("psvts", out.psvts, true) || !extract("token", out.token, true)) return false;
+    extract("pclts", out.pclts, false);
+    return true;
+}
+}  // namespace
+
+/**
+ * 获取进度上报所需的当前目录和 Web 阅读器令牌。
+ * 此函数会阻塞执行网络请求，必须由阅读器准备 worker 调用。
+ */
+bool WeReadService::LoadProgressTokens(const std::string& book_id, ProgressContext& context, Error& error) {
+    error = Error::kNone;
+    if (!SafeBookId(book_id) || context.chapter_uids.empty()) {
         error = last_error_ = Error::kProtocol;
-        out = {};
         return false;
     }
-    const bool has_pclts = extract("pclts", out.pclts, false);
-    ESP_LOGI("WeRead", "progress context ready chapters=%u psvts_len=%u token_present=1 pclts_present=%d",
-             static_cast<unsigned>(out.chapter_uids.size()), static_cast<unsigned>(out.psvts.size()),
-             has_pclts ? 1 : 0);
+    const auto path = "/web/reader/" + ReaderId(book_id) + "k" + ReaderId(context.chapter_uids.front());
+    const auto referer = "https://weread.qq.com" + path;
+    std::string response;
+    int status = 0;
+    bool requested = false;
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        response.clear();
+        status = 0;
+        if (Request("GET", path, {}, response, status, false, referer.c_str(), nullptr, false, 5000)) {
+            requested = true;
+            break;
+        }
+        if (last_error_ == Error::kNetwork && attempt < 2) {
+            vTaskDelay(pdMS_TO_TICKS(400));
+            continue;
+        }
+        break;
+    }
+    if (!requested || status != 200) {
+        if (status == 401) ClearSession();
+        error = last_error_ == Error::kNone ? Error::kNetwork : last_error_;
+        ESP_LOGW("WeRead", "progress tokens reader request failed book=%s status=%d error=%d",
+                 book_id.c_str(), status, static_cast<int>(error));
+        return false;
+    }
+    if (!ExtractReaderTokens(response, context)) {
+        ESP_LOGW("WeRead", "progress tokens missing book=%s bytes=%u", book_id.c_str(),
+                 static_cast<unsigned>(response.size()));
+        error = last_error_ = Error::kProtocol;
+        return false;
+    }
+    ESP_LOGI("WeRead", "progress tokens ready book=%s psvts_len=%u token_present=1 pclts_present=%d",
+             book_id.c_str(), static_cast<unsigned>(context.psvts.size()), context.pclts.empty() ? 0 : 1);
     return true;
+}
+
+bool WeReadService::LoadProgressContext(const std::string& book_id, ProgressContext& out, Error& error) {
+    out = {};
+    error = Error::kNone;
+    if (!SafeBookId(book_id)) { error = last_error_ = Error::kInvalidBook; return false; }
+    // 已下载书籍使用落盘的章节元数据；位置映射不再依赖每次打开都请求 158KB 目录。
+    if (LoadChapterContext(book_id, out)) {
+        error = Error::kNone;
+        return true;
+    }
+    std::string response;
+    int status = 0;
+    if (!Request("POST", "/web/book/chapterInfos", "{\"bookIds\":[\"" + book_id + "\"]}",
+                 response, status) || status != 200) {
+        if (status == 401) ClearSession();
+        error = last_error_ == Error::kNone ? Error::kNetwork : last_error_;
+        ESP_LOGW("WeRead", "progress context TOC request failed book=%s status=%d error=%d",
+                 book_id.c_str(), status, static_cast<int>(error));
+        return false;
+    }
+    std::vector<Chapter> chapters;
+    int toc_error = 0;
+    if (!ParseTocJson(response, chapters, &toc_error) || chapters.empty()) {
+        if (toc_error == -2012) {
+            ClearSession();
+            error = last_error_ = Error::kSessionExpired;
+            out = {};
+            return false;
+        }
+        error = last_error_ = Error::kProtocol;
+        ESP_LOGW("WeRead", "progress context: invalid chapter list bytes=%u api_error=%d",
+                 static_cast<unsigned>(response.size()), toc_error);
+        return false;
+    }
+    out.chapter_uids.reserve(chapters.size());
+    out.chapter_titles.reserve(chapters.size());
+    for (const auto& chapter : chapters) {
+        out.chapter_uids.push_back(chapter.uid);
+        out.chapter_titles.push_back(chapter.title);
+        out.chapter_word_counts.push_back(chapter.word_count);
+        out.chapter_indices.push_back(chapter.chapter_index == UINT32_MAX
+                                          ? static_cast<uint32_t>(out.chapter_indices.size())
+                                          : chapter.chapter_index);
+    }
+    SaveChapterContext(book_id, chapters);
+    return LoadProgressTokens(book_id, out, error);
 }
 
 /**
@@ -1138,64 +1667,77 @@ bool WeReadService::LoadProgressContext(const std::string& book_id, ProgressCont
  * 远端章节；chapter_offset 是当前可获得的本地估算偏移；reading_seconds 是上次成功
  * 上报后的有效阅读秒数。此函数同步签名并发送 HTTP 请求，只能在 worker 中调用。
  */
-bool WeReadService::ReportProgress(const std::string& book_id, const ProgressContext& context,
+bool WeReadService::ReportProgress(const std::string& book_id, ProgressContext& context,
                                   int chapter_index, uint32_t chapter_offset, int progress_percent,
                                   uint32_t reading_seconds, const std::string& summary, Error& error) {
     error = Error::kNone;
-    if (!SafeBookId(book_id) || context.chapter_uids.empty() || context.psvts.empty() || context.token.empty()) {
+    if (!SafeBookId(book_id) || context.chapter_uids.empty()) {
         error = last_error_ = Error::kProtocol;
         ESP_LOGW("WeRead", "read report rejected: progress context incomplete");
         return false;
     }
-    const auto idx = std::clamp(chapter_index, 0, static_cast<int>(context.chapter_uids.size()) - 1);
-    const auto source_chapter_index = static_cast<size_t>(idx) < context.chapter_indices.size()
-                                          ? context.chapter_indices[idx] : static_cast<uint32_t>(idx);
-    const auto now = static_cast<uint64_t>(time(nullptr));
-    const auto ts = now * 1000;
-    const auto rn = esp_random() % 1000;
-    // 微信读书使用时间戳、随机数和阅读器令牌计算 sg；再按字段名排序、URL 编码，
-    // 计算 s 签名。
-    char digest[65]{};
-    const auto sg_input = std::to_string(ts) + std::to_string(rn) + context.token;
-    uint8_t hash[32];
-    const auto* sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (!sha256 || mbedtls_md(sha256, reinterpret_cast<const unsigned char*>(sg_input.data()),
-                              sg_input.size(), hash) != 0) {
+    // 章节元数据可以来自缓存；上报所需的 psvts/token 只在真正上传时补取。
+    if (context.psvts.empty() || context.token.empty()) {
+        if (!LoadProgressTokens(book_id, context, error)) return false;
+    }
+    auto build_body = [&](const ProgressContext& ctx, int& out_index) -> std::string {
+        if (ctx.chapter_uids.empty() || ctx.psvts.empty() || ctx.token.empty()) return {};
+        out_index = std::clamp(chapter_index, 0, static_cast<int>(ctx.chapter_uids.size()) - 1);
+        const auto source_chapter_index = static_cast<size_t>(out_index) < ctx.chapter_indices.size()
+                                              ? ctx.chapter_indices[out_index]
+                                              : static_cast<uint32_t>(out_index);
+        const auto now = static_cast<uint64_t>(time(nullptr));
+        const auto ts = now * 1000;
+        const auto rn = esp_random() % 1000;
+        // 微信读书使用时间戳、随机数和阅读器令牌计算 sg；再按字段名排序、URL 编码，
+        // 计算 s 签名。
+        char digest[65]{};
+        const auto sg_input = std::to_string(ts) + std::to_string(rn) + ctx.token;
+        uint8_t hash[32];
+        const auto* sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+        if (!sha256 || mbedtls_md(sha256, reinterpret_cast<const unsigned char*>(sg_input.data()),
+                                  sg_input.size(), hash) != 0) {
+            return {};
+        }
+        for (size_t i = 0; i < sizeof(hash); ++i) std::snprintf(digest + i * 2, 3, "%02x", hash[i]);
+        const auto bid = ReaderId(book_id), cid = ReaderId(ctx.chapter_uids[out_index]);
+        const auto app_id = WebAppId();
+        const auto pc = ctx.pclts.empty() || ctx.pclts == "0" ? ReaderId(std::to_string(now)) : ctx.pclts;
+        const int pr = std::clamp(progress_percent, 0, 100);
+        const auto seconds = std::min<uint32_t>(reading_seconds, 86400);
+        ESP_LOGI("WeRead", "progress upload request book=%s chapter=%u chapter_uid=%s progress=%d offset=%u rt=%u",
+                 book_id.c_str(), static_cast<unsigned>(source_chapter_index),
+                 ctx.chapter_uids[out_index].c_str(), pr, static_cast<unsigned>(chapter_offset),
+                 static_cast<unsigned>(seconds));
+        const auto query = "appId=" + UrlEncode(app_id) + "&b=" + UrlEncode(bid) + "&c=" + UrlEncode(cid) +
+            "&ci=" + std::to_string(source_chapter_index) + "&co=" + std::to_string(chapter_offset) +
+            "&ct=" + std::to_string(now) + "&pc=" + UrlEncode(pc) + "&pr=" + std::to_string(pr) +
+            "&ps=" + UrlEncode(ctx.psvts) + "&rn=" + std::to_string(rn) +
+            "&rt=" + std::to_string(seconds) + "&sg=" + digest + "&sm=" + UrlEncode(summary) +
+            "&ts=" + std::to_string(ts);
+        uint32_t a = 0x15051505, b = a;
+        for (size_t i = query.size(); i > 1; i -= 2) {
+            a ^= uint32_t(static_cast<unsigned char>(query[i - 1])) << ((query.size() - i + 1) % 30);
+            b ^= uint32_t(static_cast<unsigned char>(query[i - 2])) << ((i - 1) % 30);
+        }
+        char signature[16];
+        std::snprintf(signature, sizeof(signature), "%lx",
+                      static_cast<unsigned long>((a & 0x7fffffff) + (b & 0x7fffffff)));
+        // JSON 字段必须与上面的规范签名字符串一致。修改签名字段时，两处都要同步调整。
+        return "{\"appId\":\"" + app_id + "\",\"b\":\"" + bid + "\",\"c\":\"" + cid +
+            "\",\"ci\":" + std::to_string(source_chapter_index) + ",\"co\":" + std::to_string(chapter_offset) +
+            ",\"ct\":" + std::to_string(now) + ",\"pc\":\"" + JsonEscape(pc) + "\",\"pr\":" +
+            std::to_string(pr) + ",\"ps\":\"" + JsonEscape(ctx.psvts) + "\",\"rn\":" + std::to_string(rn) +
+            ",\"rt\":" + std::to_string(seconds) + ",\"sg\":\"" + digest + "\",\"sm\":\"" +
+            JsonEscape(summary) + "\",\"ts\":" + std::to_string(ts) + ",\"s\":\"" + signature + "\"}";
+    };
+    int source_chapter_index = 0;
+    std::string body = build_body(context, source_chapter_index);
+    if (body.empty()) {
         error = last_error_ = Error::kUnavailable;
+        ESP_LOGW("WeRead", "read report rejected: request build failed book=%s", book_id.c_str());
         return false;
     }
-    for (size_t i = 0; i < sizeof(hash); ++i) std::snprintf(digest + i * 2, 3, "%02x", hash[i]);
-    const auto bid = ReaderId(book_id), cid = ReaderId(context.chapter_uids[idx]);
-    const auto app_id = WebAppId();
-    const auto pc = context.pclts.empty() || context.pclts == "0" ? ReaderId(std::to_string(now)) : context.pclts;
-    const int pr = std::clamp(progress_percent, 0, 100);
-    const auto seconds = std::min<uint32_t>(reading_seconds, 86400);
-    ESP_LOGI("WeRead", "progress upload request book=%s chapter=%u chapter_uid=%s progress=%d offset=%u rt=%u",
-             book_id.c_str(), static_cast<unsigned>(source_chapter_index),
-             context.chapter_uids[idx].c_str(), pr, static_cast<unsigned>(chapter_offset),
-             static_cast<unsigned>(seconds));
-    const auto query = "appId=" + UrlEncode(app_id) + "&b=" + UrlEncode(bid) + "&c=" + UrlEncode(cid) +
-        "&ci=" + std::to_string(source_chapter_index) + "&co=" + std::to_string(chapter_offset) +
-        "&ct=" + std::to_string(now) + "&pc=" + UrlEncode(pc) + "&pr=" + std::to_string(pr) +
-        "&ps=" + UrlEncode(context.psvts) + "&rn=" + std::to_string(rn) +
-        "&rt=" + std::to_string(seconds) + "&sg=" + digest + "&sm=" + UrlEncode(summary) +
-        "&ts=" + std::to_string(ts);
-    uint32_t a = 0x15051505, b = a;
-    for (size_t i = query.size(); i > 1; i -= 2) {
-        a ^= uint32_t(static_cast<unsigned char>(query[i - 1])) << ((query.size() - i + 1) % 30);
-        b ^= uint32_t(static_cast<unsigned char>(query[i - 2])) << ((i - 1) % 30);
-    }
-    char signature[16];
-    std::snprintf(signature, sizeof(signature), "%lx",
-                  static_cast<unsigned long>((a & 0x7fffffff) + (b & 0x7fffffff)));
-    // JSON 字段必须与上面的规范签名字符串一致。修改签名字段时，两处都要同步调整。
-    std::string body = "{\"appId\":\"" + app_id + "\",\"b\":\"" + bid + "\",\"c\":\"" + cid +
-        "\",\"ci\":" + std::to_string(source_chapter_index) + ",\"co\":" + std::to_string(chapter_offset) +
-        ",\"ct\":" + std::to_string(now) + ",\"pc\":\"" + JsonEscape(pc) + "\",\"pr\":" +
-        std::to_string(pr) + ",\"ps\":\"" + JsonEscape(context.psvts) + "\",\"rn\":" + std::to_string(rn) +
-        ",\"rt\":" + std::to_string(seconds) + ",\"sg\":\"" + digest + "\",\"sm\":\"" +
-        JsonEscape(summary) + "\",\"ts\":" +
-        std::to_string(ts) + ",\"s\":\"" + signature + "\"}";
     std::string response;
     int status = 0;
     if (!Request("POST", "/web/book/read", body, response, status)) {
@@ -1213,6 +1755,22 @@ bool WeReadService::ReportProgress(const std::string& book_id, const ProgressCon
             ClearSession();
             error = last_error_ = Error::kSessionExpired;
             ESP_LOGW("WeRead", "read report renewal failed book=%s", book_id.c_str());
+            return false;
+        }
+        // 续期只更新登录 cookie；进度上报仍需当前阅读页的 psvts/token/pclts。
+        // 重新加载进度上下文，绝不能拿旧 body 原样重发。
+        ProgressContext refreshed;
+        if (!LoadProgressContext(book_id, refreshed, error)) {
+            if (error == Error::kNone) error = last_error_ = Error::kSessionExpired;
+            ESP_LOGW("WeRead", "read report context refresh failed book=%s error=%d", book_id.c_str(),
+                     static_cast<int>(error));
+            return false;
+        }
+        context = std::move(refreshed);
+        body = build_body(context, source_chapter_index);
+        if (body.empty()) {
+            error = last_error_ = Error::kUnavailable;
+            ESP_LOGW("WeRead", "read report request rebuild failed book=%s", book_id.c_str());
             return false;
         }
         response.clear();
@@ -1235,9 +1793,9 @@ bool WeReadService::ReportProgress(const std::string& book_id, const ProgressCon
                  book_id.c_str(), static_cast<unsigned>(response.size()), api_error);
         return false;
     }
-    ESP_LOGI("WeRead", "read report HTTP response parsed book=%s chapter=%u uid=%s progress=%d bytes=%u; remote read-back is separate",
-             book_id.c_str(), static_cast<unsigned>(source_chapter_index),
-             context.chapter_uids[idx].c_str(), pr, static_cast<unsigned>(response.size()));
+    ESP_LOGI("WeRead", "read report HTTP response parsed book=%s chapter=%u progress=%d bytes=%u; remote read-back is separate",
+             book_id.c_str(), static_cast<unsigned>(source_chapter_index), std::clamp(progress_percent, 0, 100),
+             static_cast<unsigned>(response.size()));
     return true;
 }
 
@@ -1336,21 +1894,121 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
         return error;
     }
     std::vector<Chapter> chapters;
-    {
-        Json toc(cJSON_Parse(response.c_str()), cJSON_Delete);
-        if (!ReadToc(toc.get(), chapters) || chapters.empty()) return Error::kProtocol;
+    int toc_error = 0;
+    if (!ParseTocJson(response, chapters, &toc_error) || chapters.empty()) {
+        if (toc_error == -2012) {
+            ClearSession();
+            return Error::kSessionExpired;
+        }
+        ESP_LOGW("WeRead", "chapter list parse failed bytes=%u api_error=%d",
+                 static_cast<unsigned>(response.size()), toc_error);
+        return Error::kProtocol;
     }
 
     ESP_LOGI("WeRead", "download TOC chapters=%u", static_cast<unsigned>(chapters.size()));
+    SaveChapterContext(book.book_id, chapters);
+    // 目录响应可能达上百 KB；解析完成后立即释放，避免占用后续逐章下载所需内存。
+    response.clear();
+    response.shrink_to_fit();
     const auto bid = ReaderId(book.book_id);
     std::string token, manifest, spine, nav;
     std::unordered_map<std::string, std::string> image_entries;
-    unsigned image_serial = 0;
     Archive archive;
+    bool archive_ready = false;
     bool whole = false;
     bool cover_added = false;
+    // 续传目录由书籍 ID、章节数和目录内容共同决定；目录变化时自动换用新目录。
+    const std::string resume_dir = std::string(SD_PATH_WEREAD_BOOKS) + "/.resume-" + book.book_id + "-" +
+                                   ResumeSignature(book.book_id, chapters);
+    if (!SdEnsureDir(resume_dir.c_str())) return Error::kStorage;
+    const std::string cover_referer =
+        "https://weread.qq.com/web/reader/" + bid + "k" + ReaderId(chapters.front().uid);
+
+    auto ensure_archive = [&]() -> bool {
+        if (archive_ready) return true;
+        if (!archive.Begin(temp.path.c_str()) || !archive.Add("mimetype", "application/epub+zip") ||
+            !archive.Add(
+                "META-INF/container.xml",
+                R"(<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)"))
+            return false;
+        // 封面是可选资源。失败时继续下载正文，避免单个 CDN 图片故障阻断整本书。
+        if (!book.cover_url.empty()) {
+            TempFile cover_temp{std::string(SD_PATH_WEREAD_BOOKS) + "/.cover-" + book.book_id + ".part"};
+            remove(cover_temp.path.c_str());
+            std::string cover_url = book.cover_url;
+            if (cover_url.starts_with("//")) cover_url = "https:" + cover_url;
+            else if (cover_url.front() == '/') cover_url = "https://res.weread.qq.com" + cover_url;
+            bool cover_ok = false;
+            for (int attempt = 1; attempt <= 3 && !cover_ok; ++attempt) {
+                cover_ok = DownloadImage(cover_url, cover_referer.c_str(), cover_temp.path.c_str());
+                if (!cover_ok && last_error_ == Error::kSessionExpired && attempt < 3) {
+                    if (!RenewSession()) break;
+                } else if (!cover_ok && last_error_ == Error::kNetwork && attempt < 3) {
+                    vTaskDelay(pdMS_TO_TICKS(250 * attempt));
+                } else if (!cover_ok) break;
+            }
+            if (cover_ok) {
+                ImageFormat cover_format{};
+                if (DetectImageFormat(cover_temp.path.c_str(), cover_format)) {
+                    const std::string cover_href = std::string("images/cover.") + cover_format.extension;
+                    if (!archive.AddFile(cover_href, cover_temp.path.c_str())) return false;
+                    manifest += "<item id=\"cover-image\" href=\"" + cover_href + "\" media-type=\"" +
+                                cover_format.media_type + "\" properties=\"cover-image\"/>";
+                    cover_added = true;
+                    ESP_LOGI("WeRead", "book cover added format=%s", cover_format.extension);
+                } else {
+                    ESP_LOGW("WeRead", "book cover ignored: unsupported image format");
+                }
+            } else {
+                ESP_LOGW("WeRead", "book cover unavailable error=%d; continue without cover",
+                         static_cast<int>(last_error_));
+            }
+        }
+        archive_ready = true;
+        return true;
+    };
+
+    auto append_cached_chapter = [&](size_t index, const std::vector<CachedImage>& images) -> bool {
+        const auto id = "c" + std::to_string(index + 1);
+        if (!archive.AddFile(id + ".xhtml", CachedChapterXhtmlPath(resume_dir, index).c_str())) return false;
+        for (size_t image_index = 0; image_index < images.size(); ++image_index) {
+            const auto& image = images[image_index];
+            if (!archive.AddFile(image.href, (resume_dir + "/" + image.filename).c_str())) return false;
+            manifest += "<item id=\"" + id + "-img" + std::to_string(image_index + 1) + "\" href=\"" + image.href +
+                        "\" media-type=\"" + image.media_type + "\"/>";
+        }
+        auto title = Xml(chapters[index].title);
+        manifest += "<item id=\"" + id + "\" href=\"" + id + ".xhtml\" media-type=\"application/xhtml+xml\"/>";
+        spine += "<itemref idref=\"" + id + "\"/>";
+        nav += "<li><a href=\"" + id + ".xhtml\">" + title + "</a></li>";
+        return true;
+    };
+
+    const auto report_chapter_progress = [&](size_t index) {
+        if (progress)
+            progress(static_cast<int>((index + 1) * kChapterTransferProgressEndPercent / chapters.size()),
+                     progress_user);
+    };
+
+    size_t retry_chapter = SIZE_MAX;
+    unsigned empty_object_retries = 0;
     for (size_t i = 0; i < chapters.size(); ++i) {
         if (SdAccessIsQuiescing()) return Error::kCancelled;
+        if (retry_chapter != i) {
+            retry_chapter = SIZE_MAX;
+            empty_object_retries = 0;
+        }
+
+        // 优先复用上一轮已经完成并落盘的章节，只重新打包 EPUB。
+        std::vector<CachedImage> cached_images;
+        if (LoadCachedChapter(resume_dir, i, cached_images)) {
+            if (!ensure_archive() || !append_cached_chapter(i, cached_images)) return Error::kStorage;
+            ESP_LOGI("WeRead", "resume cached chapter %u/%u images=%u", static_cast<unsigned>(i + 1),
+                     static_cast<unsigned>(chapters.size()), static_cast<unsigned>(cached_images.size()));
+            report_chapter_progress(i);
+            continue;
+        }
+
         const auto cid = ReaderId(chapters[i].uid);
         const auto path = "/web/reader/" + bid + "k" + cid;
         const auto referer = "https://weread.qq.com" + path;
@@ -1386,10 +2044,41 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
         TempFile e0_file{shard_base + "-e0.part"};
         remove(e0_file.path.c_str());
         error = shard("e_0", e0_file.path.c_str(), true);
-        if (error != Error::kNone) return error;
+        if (error != Error::kNone) {
+            if (status == 403) {
+                token.clear();
+                if (++empty_object_retries >= 3) return Error::kUnavailable;
+                retry_chapter = i;
+                vTaskDelay(pdMS_TO_TICKS(300 * empty_object_retries));
+                --i;
+                continue;
+            }
+            return error;
+        }
         ESP_LOGI("WeRead", "chapter shard response chapter=%u part=e_0 status=%d body_bytes=%u file_bytes=%u",
                  static_cast<unsigned>(i + 1), status, static_cast<unsigned>(response.size()),
                  static_cast<unsigned>(FileSize(e0_file.path.c_str())));
+        // 流式响应不经过 response 字符串；必须检查落盘文件，HTTP 200 的 "{}" 表示 token 已失效。
+        if (FileIsEmptyJsonObject(e0_file.path.c_str())) {
+            ESP_LOGW("WeRead", "chapter shard empty object chapter=%u part=e_0; refreshing psvts",
+                     static_cast<unsigned>(i + 1));
+            token.clear();
+            if (++empty_object_retries >= 3) return Error::kUnavailable;
+            retry_chapter = i;
+            vTaskDelay(pdMS_TO_TICKS(300 * empty_object_retries));
+            --i;
+            continue;
+        }
+        const int file_api_error = FileApiErrorCode(e0_file.path.c_str());
+        if (file_api_error == -2012) {
+            ClearSession();
+            return Error::kSessionExpired;
+        }
+        if (file_api_error) {
+            ESP_LOGW("WeRead", "chapter shard API error chapter=%u part=e_0 code=%d",
+                     static_cast<unsigned>(i + 1), file_api_error);
+            return Error::kUnavailable;
+        }
         if (i == 0 && response.empty() && FileStartsWith(e0_file.path.c_str(), "PK\003\004")) {
             if (!CopyFile(e0_file.path.c_str(), temp.path.c_str())) return Error::kStorage;
             whole = true;
@@ -1426,18 +2115,49 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             std::vector<std::string> shard_paths{e0_file.path};
             std::array<TempFile, 2> shard_files;
             size_t shard_index = 0;
+            bool retry_after_empty = false;
             for (const auto* part : {"e_1", "e_3"}) {
                 vTaskDelay(pdMS_TO_TICKS(150));
                 auto& shard_file = shard_files[shard_index++];
                 shard_file.path = shard_base + (part[2] == '1' ? "-e1.part" : "-e3.part");
                 remove(shard_file.path.c_str());
                 error = shard(part, shard_file.path.c_str(), true);
-                if (error != Error::kNone) return error;
+                if (error != Error::kNone) {
+                    if (status == 403) {
+                        retry_after_empty = true;
+                        break;
+                    }
+                    return error;
+                }
                 ESP_LOGI("WeRead", "chapter shard response chapter=%u part=%s status=%d body_bytes=%u file_bytes=%u",
                          static_cast<unsigned>(i + 1), part, status, static_cast<unsigned>(response.size()),
                          static_cast<unsigned>(FileSize(shard_file.path.c_str())));
                 if (!response.empty()) return Error::kProtocol;
+                const int shard_api_error = FileApiErrorCode(shard_file.path.c_str());
+                if (shard_api_error == -2012) {
+                    ClearSession();
+                    return Error::kSessionExpired;
+                }
+                if (shard_api_error) {
+                    ESP_LOGW("WeRead", "chapter shard API error chapter=%u part=%s code=%d",
+                             static_cast<unsigned>(i + 1), part, shard_api_error);
+                    return Error::kUnavailable;
+                }
+                if (FileIsEmptyJsonObject(shard_file.path.c_str())) {
+                    ESP_LOGW("WeRead", "chapter shard empty object chapter=%u part=%s; refreshing psvts",
+                             static_cast<unsigned>(i + 1), part);
+                    retry_after_empty = true;
+                    break;
+                }
                 shard_paths.push_back(shard_file.path);
+            }
+            if (retry_after_empty) {
+                token.clear();
+                if (++empty_object_retries >= 3) return Error::kUnavailable;
+                retry_chapter = i;
+                vTaskDelay(pdMS_TO_TICKS(300 * empty_object_retries));
+                --i;
+                continue;
             }
             TempFile encoded{shard_base + ".encoded.part"};
             if (!DecodeShardFiles(shard_paths, encoded.path.c_str(), decoded.path.c_str())) {
@@ -1452,47 +2172,6 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             whole = true;
             break;
         }
-        if (!archive.file) {
-            if (!archive.Begin(temp.path.c_str()) || !archive.Add("mimetype", "application/epub+zip") ||
-                !archive.Add(
-                    "META-INF/container.xml",
-                    R"(<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)"))
-                return Error::kStorage;
-            // 封面是可选资源。失败时继续下载正文，避免单个 CDN 图片故障阻断整本书。
-            if (!book.cover_url.empty()) {
-                TempFile cover_temp{std::string(SD_PATH_WEREAD_BOOKS) + "/.cover-" + book.book_id + ".part"};
-                remove(cover_temp.path.c_str());
-                std::string cover_url = book.cover_url;
-                if (cover_url.starts_with("//")) cover_url = "https:" + cover_url;
-                else if (cover_url.front() == '/') cover_url = "https://res.weread.qq.com" + cover_url;
-                bool cover_ok = false;
-                for (int attempt = 1; attempt <= 3 && !cover_ok; ++attempt) {
-                    cover_ok = DownloadImage(cover_url, referer.c_str(), cover_temp.path.c_str());
-                    if (!cover_ok && last_error_ == Error::kSessionExpired && attempt < 3) {
-                        if (!RenewSession()) break;
-                    } else if (!cover_ok && last_error_ == Error::kNetwork && attempt < 3) {
-                        vTaskDelay(pdMS_TO_TICKS(250 * attempt));
-                    } else if (!cover_ok) break;
-                }
-                if (cover_ok) {
-                    ImageFormat cover_format{};
-                    if (DetectImageFormat(cover_temp.path.c_str(), cover_format)) {
-                        const std::string cover_href = std::string("images/cover.") + cover_format.extension;
-                        if (!archive.AddFile(cover_href, cover_temp.path.c_str())) return Error::kStorage;
-                        manifest += "<item id=\"cover-image\" href=\"" + cover_href + "\" media-type=\"" +
-                                    cover_format.media_type + "\" properties=\"cover-image\"/>";
-                        cover_added = true;
-                        ESP_LOGI("WeRead", "book cover added format=%s", cover_format.extension);
-                    } else {
-                        ESP_LOGW("WeRead", "book cover ignored: unsupported image format");
-                    }
-                } else {
-                    ESP_LOGW("WeRead", "book cover unavailable error=%d; continue without cover",
-                             static_cast<int>(last_error_));
-                }
-            }
-        }
-        auto id = "c" + std::to_string(i + 1);
         TempFile source_file{std::string(SD_PATH_WEREAD_BOOKS) + "/.chapter-source-" + book.book_id + "-" +
                              std::to_string(i + 1) + ".part"};
         TempFile xhtml_file{std::string(SD_PATH_WEREAD_BOOKS) + "/.chapter-xhtml-" + book.book_id + "-" +
@@ -1503,6 +2182,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                 fflush(source.get()) != 0) return Error::kStorage;
         }
         bool converted = false;
+        std::vector<CachedImage> chapter_images;
         if (plain) {
             converted = PlainTextToXhtml(source_file.path.c_str(), xhtml_file.path.c_str(), chapters[i].title);
         } else if (!FileLooksLikeHtml(decoded.path.c_str())) {
@@ -1512,6 +2192,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
             std::unique_ptr<FILE, decltype(&fclose)> source(fopen(decoded.path.c_str(), "rb"), fclose);
             std::unique_ptr<FILE, decltype(&fclose)> output(fopen(xhtml_file.path.c_str(), "wb"), fclose);
             Error image_error = Error::kNone;
+            unsigned chapter_image_index = 0;
             auto resolve_image = [&](const std::string& raw_url, std::string& local_href) {
                 std::string image_url = raw_url;
                 if (image_url.starts_with("//")) image_url = "https:" + image_url;
@@ -1520,7 +2201,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                 if (!image_url.starts_with("https://")) return false;
                 auto existing = image_entries.find(image_url);
                 if (existing != image_entries.end()) { local_href = existing->second; return true; }
-                const unsigned image_index = image_serial + 1;
+                const unsigned image_index = ++chapter_image_index;
                 TempFile image_temp{std::string(SD_PATH_WEREAD_BOOKS) + "/.image-" + book.book_id + "-" +
                                     std::to_string(i + 1) + "-" + std::to_string(image_index) + ".part"};
                 remove(image_temp.path.c_str());
@@ -1546,15 +2227,16 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                              static_cast<unsigned>(i + 1), image_index);
                     return false;
                 }
-                local_href = "images/wr" + std::to_string(++image_serial) + "." + format.extension;
-                if (!archive.AddFile(local_href, image_temp.path.c_str())) {
+                const std::string filename = "c" + std::to_string(i + 1) + "-img" +
+                                             std::to_string(image_index) + "." + format.extension;
+                const std::string href = "images/" + filename;
+                if (!CopyFile(image_temp.path.c_str(), (resume_dir + "/" + filename).c_str())) {
                     image_error = Error::kStorage;
                     return false;
                 }
-                image_entries.emplace(image_url, local_href);
-                const auto image_id = "img" + std::to_string(image_serial);
-                manifest += "<item id=\"" + image_id + "\" href=\"" + local_href + "\" media-type=\"" +
-                            format.media_type + "\"/>";
+                local_href = href;
+                image_entries.emplace(image_url, href);
+                chapter_images.push_back({href, format.media_type, filename});
                 return true;
             };
             if (source && output) {
@@ -1569,15 +2251,12 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
                      static_cast<unsigned>(plain ? content.size() : FileSize(decoded.path.c_str())));
             return Error::kUnavailable;
         }
-        if (!archive.AddFile(id + ".xhtml", xhtml_file.path.c_str())) return Error::kStorage;
-        auto title = Xml(chapters[i].title);
-        manifest += "<item id=\"" + id + "\" href=\"" + id + ".xhtml\" media-type=\"application/xhtml+xml\"/>";
-        spine += "<itemref idref=\"" + id + "\"/>";
-        nav += "<li><a href=\"" + id + ".xhtml\">" + title + "</a></li>";
-        ESP_LOGI("WeRead", "download chapter %u/%u", (unsigned)i + 1, (unsigned)chapters.size());
-        if (progress)
-            progress(static_cast<int>((i + 1) * kChapterTransferProgressEndPercent / chapters.size()),
-                     progress_user);
+        // 先落盘续传缓存，再写入本次 ZIP；进程中断后下次可从这里继续。
+        if (!SaveCachedChapter(resume_dir, i, xhtml_file.path, chapter_images)) return Error::kStorage;
+        if (!ensure_archive() || !append_cached_chapter(i, chapter_images)) return Error::kStorage;
+        ESP_LOGI("WeRead", "download chapter %u/%u images=%u", (unsigned)i + 1, (unsigned)chapters.size(),
+                 static_cast<unsigned>(chapter_images.size()));
+        report_chapter_progress(i);
     }
     if (!whole) {
         // 所有章节文档写完后，再补齐 EPUB 包元数据。
@@ -1613,6 +2292,7 @@ Error WeReadService::DownloadBook(const RemoteBook &book, void (*progress)(int, 
     if (!epub.Open(temp.path.c_str(), false) || epub.SpineCount() == 0) return Error::kProtocol;
     epub.Close();
     if (!store_.AtomicReplace(temp.path, destination)) return Error::kStorage;
+    RemoveResumeCache(resume_dir, chapters.size());
     InvalidateBookLibraryCache();
     ESP_LOGI("WeRead", "download committed to local shelf");
     if (progress) progress(100, progress_user);

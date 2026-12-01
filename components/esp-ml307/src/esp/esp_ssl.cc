@@ -1,13 +1,51 @@
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <arpa/inet.h>
 #include <esp_crt_bundle.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
 #include <sys/socket.h>
 #include "esp_ssl.h"
 
 static const char *TAG = "EspSsl";
+
+namespace {
+
+/** 握手失败时记录可判读的原因：证书校验标志位与当前系统时间。 */
+void LogHandshakeFailure(esp_tls_t* tls, const std::string& host, esp_err_t err, int error_code, int error_flags) {
+    char utc[32] = "unknown";
+    const time_t now = time(nullptr);
+    struct tm tm_utc {};
+    if (gmtime_r(&now, &tm_utc) != nullptr) {
+        strftime(utc, sizeof(utc), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    }
+    if (error_code == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
+        uint32_t verify_flags = 0;
+        if (auto* ssl = static_cast<mbedtls_ssl_context*>(esp_tls_get_ssl_context(tls))) {
+            verify_flags = mbedtls_ssl_get_verify_result(ssl);
+        }
+        char detail[256] = {};
+        if (verify_flags != 0) {
+            mbedtls_x509_crt_verify_info(detail, sizeof(detail), "", verify_flags);
+        }
+        for (char* p = detail; *p; ++p) {
+            if (*p == '\n') *p = ';';
+        }
+        ESP_LOGE(TAG,
+                 "operation=connect stage=tls_verify result=failed host=%s flags=0x%08x detail=%s utc=%s "
+                 "hint=check_system_clock_or_ca_bundle",
+                 host.c_str(), static_cast<unsigned>(verify_flags), detail[0] ? detail : "none", utc);
+        return;
+    }
+    ESP_LOGE(TAG, "operation=connect stage=handshake result=failed host=%s esp_err=0x%x code=-0x%x flags=0x%x utc=%s",
+             host.c_str(), static_cast<unsigned>(err), static_cast<unsigned>(-error_code),
+             static_cast<unsigned>(error_flags), utc);
+}
+
+}  // namespace
 
 EspSsl::EspSsl() {
     event_group_ = xEventGroupCreate();
@@ -59,14 +97,15 @@ bool EspSsl::Connect(const std::string& host, int port) {
 
     int ret = esp_tls_conn_new_sync(host.c_str(), host.length(), port, &cfg, tls_client_);
     if (ret != 1) {
-        esp_tls_error_handle_t last_error;
-        if (esp_tls_get_error_handle(tls_client_, &last_error) == ESP_OK) {
-            int error_code, error_flags;
+        esp_tls_error_handle_t last_error = nullptr;
+        if (esp_tls_get_error_handle(tls_client_, &last_error) == ESP_OK && last_error != nullptr) {
+            int error_code = 0, error_flags = 0;
             esp_err_t err = esp_tls_get_and_clear_last_error(last_error, &error_code, &error_flags);
             last_error_ = err;
+            LogHandshakeFailure(tls_client_, host, err, error_code, error_flags);
         } else {
             last_error_ = -1;
-            ESP_LOGE(TAG, "Failed to get error handle");
+            ESP_LOGE(TAG, "Failed to get error handle host=%s", host.c_str());
         }
         esp_tls_conn_destroy(tls_client_);
         tls_client_ = nullptr;

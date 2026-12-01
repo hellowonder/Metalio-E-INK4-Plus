@@ -31,6 +31,8 @@ struct ReaderState {
     uint32_t session_id = 0;
     uint32_t reported_reading_seconds = 0;
     bool progress_readback_done = false;
+    bool remote_apply_pending = false;
+    bool remote_apply_done = false;
 };
 
 struct ProgressReport {
@@ -222,9 +224,9 @@ Error PrepareReaderBook(BookInfo& info, PrepareProgressFn progress, void* user) 
     static std::atomic<uint32_t> next_session_id{1};
     state->session_id = next_session_id.fetch_add(1, std::memory_order_relaxed);
 
-    if (Board::GetInstance().IsNetworkReady()) {
+    WeReadService service;
+    if (service.IsLoggedIn()) {
         report(62, "正在准备微信读书进度同步");
-        WeReadService service;
         ProgressContext context;
         Error error = Error::kNone;
         if (service.LoadProgressContext(info.source_id, context, error))
@@ -237,8 +239,8 @@ Error PrepareReaderBook(BookInfo& info, PrepareProgressFn progress, void* user) 
         if (!state->remote_progress_loaded && error != Error::kNone)
             ESP_LOGW(kTag, "remote progress unavailable book=%s error=%d", info.source_id.c_str(), static_cast<int>(error));
     } else {
-        ESP_LOGI(kTag, "offline open book=%s; remote progress sync skipped", info.source_id.c_str());
-        report(72, "离线模式：使用本地阅读进度");
+        ESP_LOGI(kTag, "WeRead not logged in; remote progress sync skipped book=%s", info.source_id.c_str());
+        report(72, "未登录微信读书：使用本地阅读进度");
     }
     {
         std::lock_guard<std::mutex> lock(state_mutex);
@@ -298,14 +300,17 @@ Error PrepareReaderArticle(BookInfo& info, PrepareProgressFn progress, void* use
 bool ApplyRemoteProgress(BookSession& session) {
     auto state = ActiveState(session.Info());
     if (!state) return false;
+    if (state->remote_apply_done) return false;
     // 远端阅读时长按本次打开后的增量提交；即使远端位置较旧或离线，也要建立本次会话基线。
     state->reading_seconds_start = session.ReadingSeconds();
     if (!state->remote_progress_loaded) {
+        state->remote_apply_done = true;
         ESP_LOGI(kTag, "progress comparison: remote position unavailable; keeping local book=%s",
                  state->book.book_id.c_str());
         return false;
     }
     if (!RemoteIsNewer(state->remote_progress, session)) {
+        state->remote_apply_done = true;
         ESP_LOGI(kTag, "progress comparison: keeping local book=%s remote_pct=%.1f remote_chapter=%s remote_offset=%u remote_time=%llu local_time=%llu",
                  state->book.book_id.c_str(), state->remote_progress.fraction * 100.0f,
                  state->remote_progress.chapter_uid.c_str(),
@@ -314,37 +319,90 @@ bool ApplyRemoteProgress(BookSession& session) {
                  static_cast<unsigned long long>(BookSession::SavedReadingPositionTime(session.Info().path.c_str())));
         return false;
     }
+    if (session.StructurePending()) {
+        state->remote_apply_pending = true;
+        ESP_LOGI(kTag, "remote progress deferred until structure ready book=%s chapter=%s offset=%u pct=%.1f",
+                 state->book.book_id.c_str(), state->remote_progress.chapter_uid.c_str(),
+                 static_cast<unsigned>(state->remote_progress.chapter_offset),
+                 state->remote_progress.fraction * 100.0f);
+        return false;
+    }
     const auto& remote = state->remote_progress;
-    bool restored = false;
-    int restored_chapter = -1;
+    int remote_index = -1;
     if (state->context && !remote.chapter_uid.empty()) {
         const auto it = std::find(state->context->chapter_uids.begin(), state->context->chapter_uids.end(),
                                   remote.chapter_uid);
-        const auto chapter = static_cast<int>(it - state->context->chapter_uids.begin());
-        if (it != state->context->chapter_uids.end() &&
-            static_cast<size_t>(chapter) < state->context->chapter_word_counts.size()) {
-            const uint32_t words = state->context->chapter_word_counts[chapter];
+        if (it != state->context->chapter_uids.end()) remote_index = static_cast<int>(it - state->context->chapter_uids.begin());
+    }
+    // 远端 chapterUid + chapterOffset 归一化成基于本地目录的书内 fraction。
+    float remote_fraction = remote.fraction;
+    if (state->context && remote_index >= 0 &&
+        static_cast<size_t>(remote_index) < state->context->chapter_word_counts.size()) {
+        uint64_t total_words = 0, words_before = 0;
+        for (size_t i = 0; i < state->context->chapter_word_counts.size(); ++i) {
+            const uint32_t words = state->context->chapter_word_counts[i];
+            if (static_cast<int>(i) < remote_index) words_before += words;
+            total_words += words;
+        }
+        if (total_words > 0) {
+            const uint32_t words = state->context->chapter_word_counts[remote_index];
+            const uint64_t within = std::min<uint64_t>(remote.chapter_offset, words);
+            remote_fraction = static_cast<float>(words_before + within) / static_cast<float>(total_words);
+        }
+    }
+    bool restored = false;
+    int restored_chapter = -1;
+    if (state->context && remote_index >= 0) {
+        int local_chapter = -1;
+        // 优先用章节标题把远端目录项映射到本地 EPUB 的目录项，不能假设下标相等。
+        if (static_cast<size_t>(remote_index) < state->context->chapter_titles.size()) {
+            const std::string& remote_title = state->context->chapter_titles[remote_index];
+            if (!remote_title.empty()) {
+                for (int toc = 0; toc < session.TocCount(); ++toc) {
+                    const auto* entry = session.TocAt(toc);
+                    if (entry && entry->title == remote_title && session.GoToToc(toc)) {
+                        local_chapter = session.ChapterIndex();
+                        break;
+                    }
+                }
+            }
+        }
+        // 完整书且本地章节数与远端目录一致时，才允许按同一下标回退。
+        if (local_chapter < 0 && session.ChapterCount() == static_cast<int>(state->context->chapter_uids.size())) {
+            local_chapter = remote_index;
+        }
+        if (local_chapter >= 0 && static_cast<size_t>(remote_index) < state->context->chapter_word_counts.size()) {
+            const uint32_t words = state->context->chapter_word_counts[remote_index];
             if (words > 0) {
                 const int pct = static_cast<int>(std::min<uint64_t>(1000,
                     static_cast<uint64_t>(remote.chapter_offset) * 1000 / words));
-                restored = session.GoToChapterProgress(chapter, pct);
-                if (restored) restored_chapter = chapter;
+                restored = session.GoToChapterProgress(local_chapter, pct);
+                if (restored) restored_chapter = local_chapter;
             }
         }
     }
     if (!restored) {
-        ESP_LOGW(kTag, "remote chapter position unavailable; falling back to book percentage book=%s uid=%s pct=%.1f",
-                 state->book.book_id.c_str(), remote.chapter_uid.c_str(), remote.fraction * 100.0f);
-        restored = session.GoToReadingProgress(static_cast<int>(remote.fraction * 1000.0f));
+        ESP_LOGW(kTag, "remote chapter position unavailable; falling back to normalized book percentage book=%s uid=%s pct=%.1f",
+                 state->book.book_id.c_str(), remote.chapter_uid.c_str(), remote_fraction * 100.0f);
+        restored = session.GoToReadingProgress(static_cast<int>(remote_fraction * 1000.0f));
     } else {
-        ESP_LOGI(kTag, "remote chapter position restored book=%s uid=%s chapter=%d offset=%u",
-                 state->book.book_id.c_str(), remote.chapter_uid.c_str(), restored_chapter,
+        ESP_LOGI(kTag, "remote chapter position restored book=%s uid=%s remote_index=%d local_chapter=%d offset=%u",
+                 state->book.book_id.c_str(), remote.chapter_uid.c_str(), remote_index, restored_chapter,
                  static_cast<unsigned>(remote.chapter_offset));
     }
-    ESP_LOGI(kTag, "remote progress applied book=%s chapter=%s offset=%u fraction=%.4f result=%d",
+    state->remote_apply_pending = false;
+    state->remote_apply_done = true;
+    ESP_LOGI(kTag, "remote progress applied book=%s chapter=%s offset=%u raw_fraction=%.4f normalized_fraction=%.4f result=%d",
              state->book.book_id.c_str(), remote.chapter_uid.c_str(),
-             static_cast<unsigned>(remote.chapter_offset), remote.fraction, restored ? 1 : 0);
+             static_cast<unsigned>(remote.chapter_offset), remote.fraction, remote_fraction, restored ? 1 : 0);
     return restored;
+}
+
+/** @brief 结构扫描完成后重试打开时被推迟的远端进度定位。 */
+bool ApplyPendingRemoteProgress(BookSession& session) {
+    auto state = ActiveState(session.Info());
+    if (!state || !state->remote_apply_pending || session.StructurePending()) return false;
+    return ApplyRemoteProgress(session);
 }
 
 void OnProgressSaved(const BookSession& session, void*) {
@@ -353,6 +411,8 @@ void OnProgressSaved(const BookSession& session, void*) {
         ESP_LOGW(kTag, "progress snapshot skipped book=%s reason=context_unavailable", session.Info().source_id.c_str());
         return;
     }
+    // 远端位置还没应用前不要上传本地进度，否则会用打开时的旧本地位置覆盖云端新进度。
+    if (state->remote_progress_loaded && !state->remote_apply_done) return;
     ProgressReport report;
     report.state = state;
     report.chapter_index = std::clamp(session.ChapterIndex(), 0,

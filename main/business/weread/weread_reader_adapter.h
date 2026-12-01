@@ -16,6 +16,9 @@ Error PrepareReaderArticle(BookInfo& info, PrepareProgressFn progress = nullptr,
 /** @brief 本地 EPUB 打开后应用比本地 POS 更新的远端阅读位置。 */
 bool ApplyRemoteProgress(BookSession& session);
 
+/** @brief 结构扫描完成后重试被推迟的远端进度定位。 */
+bool ApplyPendingRemoteProgress(BookSession& session);
+
 /** @brief BookSession 接纳进度快照后异步向微信读书提交进度。 */
 void OnProgressSaved(const BookSession& session, void* user);
 

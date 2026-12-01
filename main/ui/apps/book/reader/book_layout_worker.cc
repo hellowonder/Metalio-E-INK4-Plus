@@ -11,6 +11,7 @@
 #include "assets/lang_reader.h"
 #include "boards/common/storage/sd_access.h"
 #include "business/reader/reader.h"
+#include "business/weread/weread_reader_adapter.h"
 #include "ui/apps/book/book_font_runtime.h"
 #include "ui/apps/book/book_geom.h"
 #include "ui/apps/book/book_nav.h"
@@ -75,6 +76,8 @@ static void OnLayoutDone(uint32_t token, bool ok) {
 
     InvalidateReaderPagePrefetch();
     st.reader.session->CommitLiveRelayout(st.reader.layout_anchor);
+    // 首次打开时结构可能尚未就绪；远端进度在结构提交后再应用，避免跳转被拒绝。
+    reader::weread::ApplyPendingRemoteProgress(*st.reader.session);
     const bool keep_sheet = (st.reader.read_chrome == BookUiState::ReadChrome::kSettings);
     RequestRenderReaderPage();
     if (keep_sheet) {

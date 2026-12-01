@@ -162,7 +162,7 @@ void OnReadTimeCheckpoint(lv_timer_t* /*t*/) {
     if (st.reader.opening.load() || !st.reader.session || !st.reader.session->IsOpen()) {
         return;
     }
-    const bool ok = st.reader.session->SaveProgress();
+    // 阅读时长检查点不写进度文件；只有真实翻页或退出/待机安全快照才落盘。
     if (st.reader.read_chrome == BookUiState::ReadChrome::kSettings && st.settings.reader_tab == 4 &&
         !ScreenFrontlightIsVisible() && !TouchUiFingerIsDown() && !TouchUiHasPendingEdges()) {
         RequestSettingsSheetPaint();
@@ -171,8 +171,8 @@ void OnReadTimeCheckpoint(lv_timer_t* /*t*/) {
     const uint32_t daily = st.reader.session->ReadingDailySeconds();
     const uint32_t min = sec / 60u;
     const uint32_t rem = sec % 60u;
-    ESP_LOGD(TAG, "read-time checkpoint (%us): %s total=%u sec (%u min %u sec) daily=%u sec ",
-             static_cast<unsigned>(kReadTimeCheckpointMs / 1000u), ok ? "queued" : "FAIL", static_cast<unsigned>(sec),
+    ESP_LOGD(TAG, "read-time checkpoint (%us): total=%u sec (%u min %u sec) daily=%u sec ",
+             static_cast<unsigned>(kReadTimeCheckpointMs / 1000u), static_cast<unsigned>(sec),
              static_cast<unsigned>(min), static_cast<unsigned>(rem), static_cast<unsigned>(daily));
 }
 

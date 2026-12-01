@@ -357,7 +357,8 @@ public:
      * @brief 提交 POS4 正文锚点与进度快照；合并同书待执行写入，由存储任务落盘。
      * @return 快照被接纳时返回 true；模拟器直接返回写盘结果。
      */
-    bool SaveProgress();
+    /** @param notify_remote 仅真实翻页时允许触发远端进度上报；关闭/待机等安全快照只写本地。 */
+    bool SaveProgress(bool notify_remote = false);
 
     /** @brief 设置进度快照被存储队列接纳后的观察回调；回调在调用 SaveProgress 的任务执行。 */
     using ProgressSavedFn = void (*)(const BookSession& session, void* user);

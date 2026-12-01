@@ -88,7 +88,7 @@ static void CollectInfoItems(SettingsAboutTabSettingsAboutInfoItem* items, int* 
     ++idx;
 
     items[idx].label = LangString_SETTINGS_ABOUT_FW;
-    items[idx].firmware_row = true;
+    items[idx].firmware_row = FirmwareUpdate::UpdateCheckEnabled();
     std::snprintf(items[idx].value, sizeof(items[idx].value), LangString_SETTINGS_ABOUT_FW_VER_FMT, app_desc->version);
     ++idx;
 
@@ -211,7 +211,7 @@ static void OnFirmwareRowClicked(lv_event_t* e) {
     if (!s_tab_alive.load(std::memory_order_acquire)) {
         return;
     }
-    if (s_check_busy.exchange(true, std::memory_order_acq_rel)) {
+    if (!FirmwareUpdate::UpdateCheckEnabled() || s_check_busy.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
     if (OtaConfirmDialog::IsActive()) {

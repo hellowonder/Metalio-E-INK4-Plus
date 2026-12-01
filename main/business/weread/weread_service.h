@@ -11,6 +11,7 @@ namespace reader::weread {
 /** Per-open Web reader tokens and source chapter order used by read reports. */
 struct ProgressContext {
     std::vector<std::string> chapter_uids;
+    std::vector<std::string> chapter_titles;
     std::vector<uint32_t> chapter_word_counts;
     std::vector<uint32_t> chapter_indices;
     std::string psvts;
@@ -74,7 +75,7 @@ public:
     /** 读取指定书籍的远端阅读进度。 */
     virtual bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) = 0;
     virtual bool LoadProgressContext(const std::string& book_id, ProgressContext& out, Error& error) = 0;
-    virtual bool ReportProgress(const std::string& book_id, const ProgressContext& context,
+    virtual bool ReportProgress(const std::string& book_id, ProgressContext& context,
                                 int chapter_index, uint32_t chapter_offset, int progress_percent,
                                 uint32_t reading_seconds, const std::string& summary, Error& error) = 0;
 };
@@ -107,9 +108,12 @@ public:
     /** 请求指定书籍的远端阅读进度。 */
     bool GetProgress(const std::string& book_id, RemoteProgress& out, Error& error) override;
     bool LoadProgressContext(const std::string& book_id, ProgressContext& out, Error& error) override;
-    bool ReportProgress(const std::string& book_id, const ProgressContext& context,
+    bool ReportProgress(const std::string& book_id, ProgressContext& context,
                         int chapter_index, uint32_t chapter_offset, int progress_percent,
                         uint32_t reading_seconds, const std::string& summary, Error& error) override;
+
+    /** 下载封面并跟随 WeRead/Tencent CDN 重定向；用于 302 封面 URL。 */
+    bool DownloadCover(const std::string& url, const char* output_path);
 
     /** worker 线程下载并校验 EPUB，成功后替换本地副本；progress 回调范围为 0..100%。 */
     Error DownloadBook(const RemoteBook& book, void (*progress)(int, void*) = nullptr,
@@ -126,7 +130,10 @@ private:
     bool Request(const char* method, const std::string& path, const std::string& body,
                  std::string& response, int& status, bool allow_unauthenticated = false,
                  const char* referer = nullptr, const char* epub_path = nullptr,
-                 bool stream_response_to_file = false);
+                 bool stream_response_to_file = false, int timeout_ms = 0);
+
+    /** 使用缓存的章节元数据，仅为进度上报补取阅读页 psvts/token/pclts。 */
+    bool LoadProgressTokens(const std::string& book_id, ProgressContext& context, Error& error);
 
     /** 下载微信读书章节图片；限制 HTTPS 主机并跟随受信任的 CDN 重定向。 */
     bool DownloadImage(const std::string& url, const char* referer, const char* output_path);

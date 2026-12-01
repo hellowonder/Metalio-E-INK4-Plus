@@ -3,6 +3,13 @@
 #include <string>
 #include <functional>
 
+/**
+ * 是否启用联网固件更新检查。
+ * 自编译/非官方固件必须保持 false：官方 OTA 会整包替换当前镜像。
+ * 本地升级入口（SD 卡固件、手动 URL）不受此开关影响。
+ */
+inline constexpr bool kFirmwareUpdateCheckEnabled = false;
+
 enum class FirmwareCheckStatus {
     Deferred,   // 系统暂停、已有查询或页面已经退出
     Failed,     // 查询失败或版本元数据无效
@@ -36,6 +43,11 @@ public:
 
     /** @brief 查询本次启动的版本检查是否已处理 */
     bool VersionChecked() const;
+
+    /** @brief 是否启用联网固件更新检查；关闭时版本检查直接视为已处理 */
+    static constexpr bool UpdateCheckEnabled() {
+        return kFirmwareUpdateCheckEnabled;
+    }
 
     /** @brief 查询升级是否已接纳或正在执行 */
     bool IsBusy() const {

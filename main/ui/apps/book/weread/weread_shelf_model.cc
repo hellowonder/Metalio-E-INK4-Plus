@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "business/weread/weread_store.h"
+#include "business/weread/weread_service.h"
 #include "business/weread/weread_error_text.h"
 #include "business/reader/book_cover_sidecar.h"
 #include "business/reader/list_thumbnail_cache.h"
@@ -48,6 +49,13 @@ uint32_t CoverUrlRevision(const std::string& url) {
 
 std::string CoverCacheKey(const std::string& book_id) {
     return "weread:" + book_id;
+}
+
+/** 日志保留 scheme/host/path，去掉可能带签名的 query，避免泄露访问凭据。 */
+std::string LoggableCoverUrl(const std::string& url) {
+    const size_t query = url.find('?');
+    if (query == std::string::npos) return url;
+    return url.substr(0, query) + "?<redacted>";
 }
 
 std::vector<reader::book_screen::ShelfEntry> MakeEntries(
@@ -215,7 +223,30 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
                                           cancelled ? IsCancelled : nullptr,
                                           const_cast<std::atomic<bool>*>(cancelled),
                                           HttpCacheApp::Books, &status);
+    // 微信读书封面常返回 302，通用下载器不跟随重定向；这里用 WeRead 图片下载通道。
+    if (!downloaded && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
+        !cache_path.empty() && store.EnsureStore()) {
+        const std::string redirect_path = cache_path + ".redirect.img";
+        remove(redirect_path.c_str());
+        WeReadService service;
+        if (service.IsLoggedIn() && service.DownloadCover(url, redirect_path.c_str()) &&
+            DecodeImageFileToL8(redirect_path.c_str(), max_width, max_height, out,
+                                cancelled ? IsCancelled : nullptr,
+                                const_cast<std::atomic<bool>*>(cancelled))) {
+            out.BindDsc();
+            store.SaveCoverCache(book, redirect_path);
+            CacheListThumbnail(list_cache_key.c_str(), max_width, max_height, list_cache_bytes, list_cache_revision, out);
+            remove(redirect_path.c_str());
+            return {};
+        }
+        remove(redirect_path.c_str());
+        ESP_LOGW(kTag, "cover redirect download failed book=%s url=%s error=%d", book.book_id.c_str(),
+                 LoggableCoverUrl(url).c_str(), static_cast<int>(service.LastError()));
+    }
     if (!downloaded) {
+        ESP_LOGW(kTag, "cover download failed book=%s url=%s status=%d error=%s",
+                 book.book_id.c_str(), LoggableCoverUrl(url).c_str(), status,
+                 error.empty() ? "unknown" : error.c_str());
         if ((status == 404 || status == 410) && !missing_path.empty() && store.EnsureStore()) {
             SdAccessTransaction access;
             if (access) {
@@ -227,8 +258,10 @@ reader::book_screen::ModelResult WeReadBookModel::LoadCover(
                                out);
             return {};
         }
+        std::string message = error.empty() ? "cover download failed" : std::move(error);
+        message += " url=" + LoggableCoverUrl(url) + " status=" + std::to_string(status);
         return {cancelled && cancelled->load(std::memory_order_acquire) ? Code::kCancelled : Code::kUnavailable,
-                error.empty() ? "cover download failed" : std::move(error)};
+                std::move(message)};
     }
     if (cancelled && cancelled->load(std::memory_order_acquire))
         return {Code::kCancelled, "cover request cancelled"};

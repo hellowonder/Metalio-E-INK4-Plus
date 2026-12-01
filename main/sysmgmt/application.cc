@@ -234,8 +234,9 @@ bool Application::Start() try {
     BootStandbyCheckpoint();
     if (firmware.VersionChecked()) {
         conversation.RefreshConfiguration();
-        TimeServiceSyncNetwork();
     }
+    // 授时不依赖版本检查结果：TLS 证书校验依赖正确的系统时间，版本检查失败时也必须校准 RTC。
+    TimeServiceSyncNetwork();
     BootStandbyCheckpoint();
     InitializeDeviceMcpTools(
         board,
